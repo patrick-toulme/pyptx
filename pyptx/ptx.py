@@ -101,12 +101,16 @@ def _check_frag(
     count: int,
     dtype_name: str,
     label: str,
+    allow: set[str] | None = None,
 ) -> list[Reg]:
     """Normalize an mma fragment argument and check its register count.
 
     Accepts a RegArray or a list/sequence of Reg. Returns the flat list
-    for the operand tuple.
+    for the operand tuple. ``allow`` widens the accepted declared type
+    (exact ``dtype_name`` match when None) — used for the block-scale
+    fragments, where ptxas accepts any 32-bit register (.b32/.u32/.s32).
     """
+    allowed = {dtype_name} if allow is None else allow
     if isinstance(frag, RegArray):
         regs = [frag[i] for i in range(frag.count)]
         declared = frag._dtype.name
@@ -123,7 +127,7 @@ def _check_frag(
             f"mma fragment {label!r} needs {count} registers for this "
             f"kind, got {len(regs)}"
         )
-    if declared is not None and declared != dtype_name:
+    if declared is not None and declared not in allowed:
         raise ValueError(
             f"mma fragment {label!r} must be .{dtype_name} registers "
             f"for this kind, got .{declared}"
@@ -134,7 +138,7 @@ def _check_frag(
                 f"mma fragment {label!r} must contain registers, got "
                 f"{type(r).__name__}"
             )
-        if declared is None and r.dtype.name != dtype_name:
+        if declared is None and r.dtype.name not in allowed:
             raise ValueError(
                 f"mma fragment {label!r} must be .{dtype_name} registers "
                 f"for this kind, got .{r.dtype.name} ({r.name})"
@@ -1455,19 +1459,21 @@ class _Mma:
         shape_k, a_regs, b_regs = self._BLOCK_SCALE_SHAPES[kind]
         d_regs = _check_frag(d, a_regs, "f32", "d")
         c_regs = _check_frag(c, a_regs, "f32", "c")
-        a_regs_l = _check_frag(a, a_regs, "b32", "a")
-        b_regs_l = _check_frag(b, b_regs, "b32", "b")
+        a_regs_l = _check_frag(a, a_regs, "b32", "a",
+                               allow={"b32", "u32", "s32"})
+        b_regs_l = _check_frag(b, b_regs, "b32", "b",
+                               allow={"b32", "u32", "s32"})
 
         for label, scale_reg in (("scale_a", scale_a), ("scale_b", scale_b)):
             if not isinstance(scale_reg, Reg):
                 raise ValueError(
-                    f"{label} must be a single .b32 register holding the "
+                    f"{label} must be a single 32-bit register holding the "
                     f"packed {dtype_scale.name} factors, got "
                     f"{type(scale_reg).__name__}"
                 )
-            if scale_reg.dtype.name != "b32":
+            if scale_reg.dtype.bits != 32:
                 raise ValueError(
-                    f"{label} must be a .b32 register (packed "
+                    f"{label} must be a 32-bit register (packed "
                     f"{dtype_scale.name} factors), got .{scale_reg.dtype.name}"
                 )
 

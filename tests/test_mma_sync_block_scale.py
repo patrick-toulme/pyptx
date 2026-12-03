@@ -9,6 +9,7 @@ not on PATH.
 """
 from __future__ import annotations
 
+import functools
 import shutil
 import subprocess
 
@@ -17,7 +18,7 @@ import pytest
 from pyptx import kernel, ptx, reg
 from pyptx.emitter import emit
 from pyptx.spec.validate import FamilyTargetWarning
-from pyptx.types import b32, e2m1, e4m3, e5m2, f32, ue4m3, ue8m0
+from pyptx.types import b32, e2m1, e4m3, e5m2, f32, f64, s32, ue4m3, ue8m0, u32
 
 
 def _emit_ptx(kfn) -> str:
@@ -188,7 +189,10 @@ def test_wrong_fragment_dtype_raises():
         k._trace()
 
 
-def test_scale_operands_must_be_single_b32_regs():
+def test_scale_operands_must_be_32_bit_regs():
+    """The scale registers only need to be 32-bit wide — ptxas takes any
+    32-bit register class (.b32/.u32/.s32/.f32) there, but not wider."""
+
     @kernel(arch="sm_120a", grid=(1, 1, 1), block=(32, 1, 1))
     def k():
         a = reg.array(b32, 4)
@@ -198,11 +202,59 @@ def test_scale_operands_must_be_single_b32_regs():
         ptx.mma.sync_block_scale(
             kind="mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
             d=d, a=a, b=b, c=c,
-            scale_a=reg.scalar(f32), scale_b=reg.scalar(b32),
+            scale_a=reg.scalar(f64), scale_b=reg.scalar(b32),
         )
         ptx.ret()
 
-    with pytest.raises(ValueError, match="scale_a must be a .b32"):
+    with pytest.raises(ValueError, match="scale_a must be a 32-bit register"):
+        k._trace()
+
+
+def test_u32_fragments_and_scales_emit_like_the_b32_golden():
+    """Any 32-bit register class is accepted for the A/B fragments and
+    scale registers; the emitted mma instruction is identical because
+    register types do not appear in the instruction text."""
+
+    @kernel(arch="sm_120a", grid=(1, 1, 1), block=(32, 1, 1))
+    def k():
+        a = reg.array(u32, 4)
+        b = reg.array(u32, 2)
+        c = reg.array(f32, 4)
+        d = reg.array(f32, 4)
+        sfa = reg.scalar(u32)
+        sfb = reg.scalar(s32)
+        ptx.mma.sync_block_scale(
+            kind="mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
+            d=d, a=a, b=b, c=c,
+            scale_a=sfa, byte_id_a=0, thread_id_a=0,
+            scale_b=sfb, byte_id_b=0, thread_id_b=3,
+        )
+        ptx.ret()
+
+    def mma_lines(text: str) -> list[str]:
+        return [line.strip() for line in text.splitlines() if "mma.sync" in line]
+
+    golden = _emit_ptx(_kernel("mxf4nvf4", scale_vec=4, dtype_scale=ue4m3))
+    assert mma_lines(_emit_ptx(k)) == mma_lines(golden)
+
+
+def test_f64_fragments_stay_rejected():
+    """The 32-bit relaxation must not leak to 64-bit register classes."""
+
+    @kernel(arch="sm_120a", grid=(1, 1, 1), block=(32, 1, 1))
+    def k():
+        a = reg.array(f64, 4)
+        b = reg.array(b32, 2)
+        c = reg.array(f32, 4)
+        d = reg.array(f32, 4)
+        ptx.mma.sync_block_scale(
+            kind="mxf4nvf4", scale_vec=4, dtype_scale=ue4m3,
+            d=d, a=a, b=b, c=c, scale_a=reg.scalar(b32),
+            scale_b=reg.scalar(b32),
+        )
+        ptx.ret()
+
+    with pytest.raises(ValueError, match="must be .b32"):
         k._trace()
 
 
@@ -292,6 +344,24 @@ def _run_ptxas(text: str, arch: str):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _ptxas_supports_91() -> bool:
+    """True when ptxas accepts .version 9.1 (the 4X/ue8m0 combo needs
+    PTX ISA 9.1). Probed A/B-style against the same PTX at 8.7: a
+    toolchain that cannot even assemble the 8.7 baseline is broken, and
+    the test keeps failing instead of hiding behind a skip."""
+    ok = lambda v: _run_ptxas(
+        f".version {v}\n.target sm_120a\n.address_size 64\n"
+        ".visible .entry probe() { ret; }\n", "sm_120a",
+    ).returncode == 0
+    assert ok("8.7"), (
+        "ptxas cannot assemble .version 8.7 / sm_120a — the toolchain "
+        "itself is broken (too old for the arch?), so the 9.1 probe is "
+        "meaningless"
+    )
+    return ok("9.1")
+
+
 @pytest.mark.skipif(
     shutil.which("ptxas") is None,
     reason="ptxas not available",
@@ -330,6 +400,10 @@ class TestPtxas:
         with pytest.raises(ValueError, match="PTX ISA 9.1"):
             _kernel("mxf4nvf4", scale_vec=4, dtype_scale=ue8m0,
                     version=(8, 7))._trace()
+        if not _ptxas_supports_91():
+            pytest.skip(
+                "ptxas lacks PTX ISA 9.1 (needed by .scale_vec::4X + .ue8m0)"
+            )
         # ...but the emitted PTX 9.1 text assembles.
         text91 = _emit_ptx(_kernel("mxf4nvf4", scale_vec=4,
                                    dtype_scale=ue8m0, version=(9, 1)))
