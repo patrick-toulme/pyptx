@@ -556,6 +556,17 @@ def _require_gpu():
             "GPU runtime tests require jax[cuda], the C++ launch shim, "
             "and a real NVIDIA device"
         )
+    # The kernels tested here are hard-coded to sm_120a: ptxas emits an
+    # arch-specific cubin and the driver rejects it on any other family
+    # (CUDA_ERROR_NO_BINARY_FOR_GPU) — the same failure _SM90A_REQUIRED
+    # gates for sm_90a kernels. Skip unless the device is a cc 12.0 GPU.
+    from pyptx._arch import _query_compute_capability
+
+    cc = _query_compute_capability()
+    if cc is not None and cc != (12, 0):
+        pytest.skip(
+            f"sm_120a kernels need a cc 12.0 GPU; device cc is {cc}"
+        )
     return jnp
 
 
