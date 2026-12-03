@@ -68,6 +68,12 @@ def symbolic_trace(statements, event_cap: int = 200000, step_cap: int = 5_000_00
     reaches the function's end and the whole body is covered. The bound is
     keyed by target label (stable across passes), so two programs force the
     same decisions in lockstep.
+
+    brx.idx control flow is not modeled (the trace continues past it), but
+    the dispatch event itself — index register value plus target-list name —
+    is part of the observable trace, so a pass that corrupts the index is
+    still caught. Passes must not reorder across a brx (they don't: see
+    analysis.SIDE_EFFECTING and optimize.list_schedule).
     """
     label_idx = {s.name: i for i, s in enumerate(statements) if isinstance(s, Label)}
     env: dict[str, str] = {}          # register name -> current value hash
@@ -161,9 +167,12 @@ def symbolic_trace(statements, event_cap: int = 200000, step_cap: int = 5_000_00
 
         # observable event: side-effecting op, hashing only the operands it
         # READS (exclude a written destination — operand[0] when it is a
-        # register/vector destination).
+        # register/vector destination). brx.idx reads its operand[0] (the
+        # index register), so it must be hashed too.
         if op in SIDE_EFFECTING:
-            dest_written = isinstance(dest, (RegisterOperand, VectorOperand, ParenthesizedOperand))
+            dest_written = op != "brx" and isinstance(
+                dest, (RegisterOperand, VectorOperand, ParenthesizedOperand)
+            )
             read_ops = operands[1:] if dest_written else operands
             ev = (op, tuple(s.modifiers), tuple(key(o) for o in read_ops), take)
             events.append(_h(repr(ev)))

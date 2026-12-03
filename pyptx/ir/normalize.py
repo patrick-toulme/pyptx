@@ -15,6 +15,7 @@ What's preserved (the semantic content):
 - All RegDecls (type, name, count)
 - All VarDecls (state_space, type, name, array_size, alignment)
 - All Labels (name)
+- All BranchTargets (name, labels)
 - All Functions (is_entry, name, params, return_params, body, linking)
 - All Blocks (body)
 - Module header (version, target, address_size)
@@ -27,6 +28,7 @@ from pyptx.ir.nodes import (
     AddressSize,
     BlankLine,
     Block,
+    BranchTargets,
     Comment,
     Function,
     ImmediateOperand,
@@ -108,6 +110,8 @@ def _normalize_body(body) -> list:
             result.append(_normalize_var_decl(s))
         elif isinstance(s, Label):
             result.append(Label(name=s.name))
+        elif isinstance(s, BranchTargets):
+            result.append(BranchTargets(name=s.name, labels=s.labels))
         elif isinstance(s, Block):
             # Flatten nested blocks — the { } scope is lost but the
             # instruction sequence is preserved for semantic comparison

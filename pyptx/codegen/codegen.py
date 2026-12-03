@@ -17,6 +17,7 @@ from pyptx.ir.nodes import (
     AddressOperand,
     BlankLine,
     Block,
+    BranchTargets,
     Comment,
     Function,
     ImmediateOperand,
@@ -142,6 +143,18 @@ class _CodeGen:
         self._all_pyvars: set[str] = set()  # all Python var names ever used (for uniqueness)
         self.sugar: bool = sugar
         self._label_annotations: dict[str, str] = {}  # label → comment to emit before it
+        # .branchtargets tables seen so far (name → labels). The brx
+        # codegen rule needs the labels, which live in a separate
+        # statement from the brx instruction itself.
+        self._branch_tables: dict[str, tuple[str, ...]] = {}
+        # A table awaiting its brx: the very next statement must be the
+        # brx that references it, otherwise the table is emitted raw.
+        self._pending_table: tuple[str, tuple[str, ...]] | None = None
+        # Table names already present in the traced output — consumed
+        # by a ptx.brx_idx() call or flushed verbatim. A table must be
+        # declared exactly once; a second brx through the same name
+        # takes the generic path against the existing declaration.
+        self._table_emitted: set[str] = set()
 
     def line(self, text: str) -> None:
         self._lines.append(f"{self._indent}{text}")
@@ -346,6 +359,11 @@ def _emit_function(
     cg._reg_singles = {}
     cg._var_names = {}
     cg._all_pyvars = set()
+    # Dispatch tables are function-scoped in PTX: don't let a table
+    # seen (or emitted) in one function satisfy another function's brx.
+    cg._branch_tables = {}
+    cg._pending_table = None
+    cg._table_emitted = set()
 
     # Build @kernel kwargs
     kwargs: list[str] = [f'arch="{arch}"', f"version={version}"]
@@ -828,6 +846,14 @@ def _emit_body_stmts(body, cg: _CodeGen, *, sugar: bool = False) -> None:
         _emit_body_stmts_single(body[idx], cg, sugar=sugar)
         idx += 1
 
+    # A .branchtargets table with no following statement in this slice
+    # would silently vanish from the generated code — and at the top
+    # level it would leak into the next function's first statement via
+    # the shared _pending_table. Flush it verbatim; nothing can be
+    # separated from its brx here, since a table only trails a slice
+    # when its brx is absent (a brx is never a loop's backward bra).
+    _flush_pending_table(cg)
+
 
 def _extract_operand_value(op) -> int | None:
     """Extract a numeric value from a register index or immediate."""
@@ -1055,12 +1081,47 @@ def _emit_pipe_chain(chain: list[tuple[str, "Instruction"]], cg: "_CodeGen") -> 
     cg.line(line)
 
 
+def _flush_pending_table(cg: "_CodeGen") -> None:
+    """Emit a pending .branchtargets table verbatim (ptx.raw).
+
+    Used whenever the table's brx does not consume it: the table must
+    still reach the traced output (declaration before use), it just
+    must not be re-declared by a brx_idx call.
+    """
+    if cg._pending_table is None:
+        return
+    name, labels = cg._pending_table
+    cg._pending_table = None
+    cg._table_emitted.add(name)
+    cg.line(f'ptx.raw("{name}: .branchtargets {", ".join(labels)};")')
+
+
 def _emit_body_stmts_single(stmt, cg: _CodeGen, *, sugar: bool = False) -> None:
     """Emit a single body statement."""
+    # A .branchtargets table is emitted by the ptx.brx_idx() call that
+    # follows it — unless the next statement is not that brx, in which
+    # case the table is flushed verbatim (orphan table).
+    if cg._pending_table is not None:
+        (name, _) = cg._pending_table
+        consumes = (
+            isinstance(stmt, Instruction)
+            and stmt.opcode == "brx"
+            and stmt.predicate is None  # predicated brx takes the generic path
+            and any(
+                isinstance(op, LabelOperand) and op.name == name
+                for op in stmt.operands
+            )
+        )
+        if not consumes:
+            _flush_pending_table(cg)
+
     if isinstance(stmt, RegDecl):
         _emit_reg_decl(stmt, cg)
     elif isinstance(stmt, VarDecl):
         _emit_var_decl(stmt, cg)
+    elif isinstance(stmt, BranchTargets):
+        cg._branch_tables[stmt.name] = stmt.labels
+        cg._pending_table = (stmt.name, stmt.labels)
     elif isinstance(stmt, Instruction):
         if sugar:
             if stmt.opcode == "wgmma" and any("fence" in m for m in stmt.modifiers):
@@ -1283,6 +1344,35 @@ def _emit_instruction(inst: Instruction, cg: _CodeGen) -> None:
     if inst.opcode == "bra" and len(inst.operands) == 1 and not inst.modifiers:
         target = cg.operand(inst.operands[0])
         cg.line(f"ptx.bra({target}{pred_str})" if pred_str else f"ptx.bra({target})")
+        return
+
+    # brx.idx → ptx.brx_idx: the typed form is the only faithful one,
+    # because the .branchtargets table it needs lives in a separate
+    # statement that the generic ptx.inst.* path cannot express.
+    # (A predicated brx has no typed form — ptx.brx_idx takes no pred —
+    # so it falls through to ptx.inst.brx... below.)
+    if inst.opcode == "brx" and inst.predicate is None:
+        from pyptx.ptx import _codegen_brx
+        brx_line = _codegen_brx(inst, cg)
+        if brx_line is not None:
+            cg.line(brx_line)
+            cg._pending_table = None  # the table was consumed
+            return
+        # The typed form refused this brx (e.g. an immediate index —
+        # ptx.brx_idx requires a Reg). If the pending table is this
+        # brx's, flush it now so it stays *before* its use: the generic
+        # path re-traces against the table, which must already be
+        # declared.
+        if (
+            len(inst.operands) == 2
+            and isinstance(inst.operands[1], LabelOperand)
+            and cg._pending_table is not None
+            and cg._pending_table[0] == inst.operands[1].name
+        ):
+            _flush_pending_table(cg)
+
+    if inst.opcode == "trap" and not inst.modifiers and not inst.operands:
+        cg.line("ptx.trap()")
         return
 
     # Sugar rewrites: replace verbose ptx.inst.* with high-level DSL calls

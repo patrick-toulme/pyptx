@@ -27,6 +27,47 @@ with ptx.loop("k_loop", pred=(tid < 4)):
 
 Important point: these are still PTX control-flow emitters. They are not high-level dataflow constructs.
 
+### Dispatch: `ptx.switch`
+
+For branching on a run-time index — selecting one of several code
+paths from a value the kernel reads at run time (an op id, a state
+machine stage, a per-CTA variant) — use `ptx.switch`. It emits a
+bounds check, a `.branchtargets` table and one `brx.idx` (PTX ISA
+6.0+, every current target):
+
+```python
+selector = reg.from_(ptx.sreg("%ctaid.x"), u32)  # e.g. a warp- or CTA-uniform id
+
+with ptx.switch(selector, n=len(handlers)) as sw:
+    for i, handler in enumerate(handlers):
+        with sw.case(i):
+            handler()                   # or inline case bodies
+    with sw.default():
+        ptx.trap()                      # unknown selector fails loudly
+```
+
+- The index must be a 32-bit register (`cvt` a 64-bit value first).
+  `uniform=True` (the default) emits `brx.idx.uni`, promising every
+  active thread in the warp takes the same target — true whenever the
+  index is warp-uniform, e.g. read from CTA-uniform state. Pass
+  `uniform=False` for a per-thread index.
+- Cases may be written in any order; each index in `[0, n)` at most
+  once. A case never written falls to the default.
+- Without `sw.default()`, an index outside the written cases does
+  nothing: it jumps to the end of the switch. The bounds check always
+  routes an out-of-range index to the default — an unguarded `brx.idx`
+  on an out-of-range index is undefined behaviour.
+- `mode="chain"` emits a `setp.eq.u32` + `@p bra` compare chain with
+  identical semantics instead of the table: the fallback if a pass or
+  toolchain mishandles `brx`, and the A/B baseline when measuring the
+  cost of the dispatch itself.
+
+The low-level form is `ptx.brx_idx(index, targets)`, which emits a
+table plus one `brx.idx` and returns the table name — use it when you
+want the raw instruction without the case machinery. See
+`examples/select_op.py` and `tests/test_dispatch_gpu.py` (runs the
+dispatch on a real device through the raw CUDA driver).
+
 ## Special Registers And Addresses
 
 Examples:
@@ -95,7 +136,7 @@ The generated API reference for `pyptx.ptx` is comprehensive, but it is intentio
 
 When you browse `pyptx.ptx`, think in these groups:
 
-1. control flow: `if_`, `loop`, `kloop`, `scope`
+1. control flow: `if_`, `loop`, `kloop`, `scope`, `switch`
 2. addressing and params: `addr`, `param`, `cvta`
 3. barriers and pipeline: `mbarrier`, `named_barrier`, `pipeline`
 4. matrix/tensor ops: `wgmma`, `tma`, `stmatrix`, `ldmatrix`
