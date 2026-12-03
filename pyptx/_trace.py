@@ -22,11 +22,19 @@ from pyptx.ir.nodes import (
 class TraceContext:
     """Accumulates IR nodes during kernel tracing."""
 
-    def __init__(self, *, ptx_version: tuple[int, int] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ptx_version: tuple[int, int] | None = None,
+        target: str | None = None,
+    ) -> None:
         self.reg_decls: list[RegDecl] = []
         self.var_decls: list[VarDecl] = []
         self.statements: list[Statement] = []
         self.ptx_version: tuple[int, int] | None = ptx_version
+        # The module target (e.g. "sm_120a") the kernel will be compiled
+        # for. Used by the family-specific feature check in spec validation.
+        self.target: str | None = target
         self._label_counter = 0
         self._reg_counter: dict[str, int] = {}  # prefix -> next id
         self._if_stack: list[tuple[str, str]] = []  # (else_lbl, end_lbl)
@@ -94,9 +102,13 @@ def get_ctx() -> TraceContext:
 
 
 @contextmanager
-def trace_scope(*, ptx_version: tuple[int, int] | None = None) -> Generator[TraceContext, None, None]:
+def trace_scope(
+    *,
+    ptx_version: tuple[int, int] | None = None,
+    target: str | None = None,
+) -> Generator[TraceContext, None, None]:
     """Context manager that activates a fresh TraceContext."""
-    ctx = TraceContext(ptx_version=ptx_version)
+    ctx = TraceContext(ptx_version=ptx_version, target=target)
     old = getattr(_local, "ctx", None)
     _local.ctx = ctx
     try:

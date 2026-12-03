@@ -23,6 +23,26 @@ from pyptx.types import bf16, f32, b32, pred
 from pyptx.kernel import TensorSpec, TmaDescriptorHandle
 
 
+def _device_cc() -> tuple[int, int] | None:
+    """Compute capability of the first CUDA device, or None."""
+    from pyptx._arch import _query_compute_capability
+    return _query_compute_capability()
+
+
+_CC = _device_cc()
+
+# The end-to-end kernels here target sm_90a. Lowering compiles the PTX
+# to a cubin and loads it, and neither the driver nor ptxas will accept
+# an arch-specific binary on a foreign family (CUDA_ERROR_
+# NO_BINARY_FOR_GPU) — so on a GPU of another family, skip. CPU-only
+# machines keep running these: without a device the cubin step is
+# skipped there.
+_SM90A_REQUIRED = pytest.mark.skipif(
+    jax.default_backend() == "gpu" and (_CC is None or _CC[0] != 9),
+    reason=f"sm_90a kernels need a Hopper GPU; device cc is {_CC}",
+)
+
+
 # ---------------------------------------------------------------------------
 # The kernel from CLAUDE.md (lightly adapted)
 # ---------------------------------------------------------------------------
@@ -166,10 +186,16 @@ class TestTargetSnippet:
         assert text1 != text2
 
     def test_shape_kwargs_and_template_kwargs_independent(self):
-        """Shape vars (M, K) and template params (BM, BK) are separate."""
+        """Shape vars (M, K) and template params (BM, BK) are separate:
+        template params (BM) specialize the code, while M is a
+        grid/tensor-shape concern that never reaches the PTX body — the
+        snippet resolves it into the launch grid and the host-side TMA
+        descriptor encode only. (The original assertion expected M to
+        change the PTX; it cannot — M appears nowhere in the kernel
+        body.)"""
         text1 = wgmma_gemm.ptx(M=4096, N=4096, K=4096, BM=128)
         text2 = wgmma_gemm.ptx(M=8192, N=4096, K=4096, BM=128)
-        assert text1 != text2  # different M produces different PTX
+        assert text1 == text2  # M alone does not change the code
 
     def test_jit_lowering_produces_custom_call(self):
         """Inside @jax.jit, the kernel lowers to a stablehlo.custom_call.
@@ -258,6 +284,7 @@ class TestTargetSnippet:
 # ---------------------------------------------------------------------------
 
 class TestSimpleEndToEnd:
+    @_SM90A_REQUIRED
     def test_vector_add_lowering(self):
         """A simple vector add kernel inside @jax.jit."""
         @kernel(

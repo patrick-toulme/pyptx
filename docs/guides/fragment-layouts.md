@@ -295,6 +295,105 @@ For Blackwell:
 3. **v4 global stores** from the loaded registers.
 4. **Dealloc TMEM** at kernel exit.
 
+## NVFP4: mma.m16n8k64 With e2m1 And Scale Factors
+
+The block-scaled MMA (`mma.sync.aligned.m16n8k64...block_scale`) keeps
+the warp-level fragment idea but adds two twists: four e2m1 values pack
+into each byte of global memory (eight per `.b32` register), and each
+row of A and each 16-wide K-block gets a ue4m3 scale factor that
+arrives through *metadata registers*, not through A or B.
+
+### The packed A fragment
+
+For `m16n8k64` with `.e2m1`, each lane holds **four** `.b32` registers,
+each containing eight e2m1 elements (PTX ISA 9.7.16.5.11). With the
+usual `group_id = laneid >> 2`, `t_in_group = laneid & 3`:
+
+```
+element i of register a[i // 8], at bits [4*(i % 8), +4):
+
+row = group_id              for i in [0,8)  and [16,24)
+    = group_id + 8          otherwise
+col = t_in_group*8 + (i & 7)     for i < 16
+    = t_in_group*8 + (i & 7) + 32   for i >= 16
+```
+
+Because eight consecutive e2m1 values are four consecutive packed
+bytes (little-endian: element `2j` in the low nibble of byte `j`,
+`2j+1` in the high nibble — the same order `cvt.rn.satfinite.e2m1x2`
+produces), **each register is one aligned u32 load** from a row-major
+packed tile. For `A` stored as `(16, 32) uint8`:
+
+```
+a0 = A[group_id,   t_in_group*4 .. +4)      # k-half 0, row group_id
+a1 = A[group_id+8, t_in_group*4 .. +4)
+a2 = A[group_id,   t_in_group*4+16 .. +4)   # k-half 1 (cols 32-63)
+a3 = A[group_id+8, t_in_group*4+16 .. +4)
+```
+
+No shuffle, no PRMT: the packed memory layout *is* the fragment
+layout, one `ld.global.u32` per register. B is the same story with two
+registers (`b0` at `t_in_group*4`, `b1` at `+16` of `B_T`'s row
+`group_id`) — see `examples/blackwell/nvfp4_gemm.py` for the whole
+tile end to end.
+
+### Loading A From Smem With ldmatrix.x4
+
+When A is staged in shared memory instead of global, `ptx.ldmatrix`
+produces the same four fragment registers as the loads above. Stage
+the 16x64 FP4 tile row-major — 16 rows of 32 bytes, byte-for-byte a
+16x16 b16 tile, so the canonical `m16n8k16` A-load pattern applies
+(lane `l` can copy its 16 bytes to tile offset `16*l`, or any staging
+that leaves the tile row-major) — and have lane `8m + s` point at its
+16-byte group
+
+```
+32*s + 16*(m >> 1) + 256*(m & 1)
+```
+
+— row `s`, k-half `m >> 1`, row-block `m & 1`. Then:
+
+```python
+ptx.ldmatrix(dst=[a0, a1, a2, a3], src=ptx.addr(src), layout="m8n8.x4")
+```
+
+`a0..a3` come out identical to the four `ld.global.u32` loads above;
+`tests/test_gpu_nvfp4.py::test_gpu_ldmatrix_feeds_mma_from_smem` pins
+this on hardware by requiring both paths to give the same D.
+
+The `.b8x16.b4x16_p64` ldmatrix forms are *not* needed for NVFP4:
+they serve unpacked FP4 in 8-bit containers, and NVFP4 weights arrive
+packed.
+
+### The Scale Side: Metadata Registers
+
+Each lane also carries a `.b32` **scale metadata register**: four
+ue4m3 bytes, little-endian, byte `c` = the scale of K-block `c` (a
+16-wide chunk of K). The `byte_id` / `thread_id` modifiers you pass
+to `ptx.mma.sync_block_scale` fix which lanes must carry which
+scales:
+
+- With `scale_vec::4X` (the NVFP4 shape), all four bytes of every
+  metadata register are used and `byte_id` must be 0.
+- With `thread-id-a = 0`, lane `4q + 0` holds row `q`'s four chunk
+  scales and lane `4q + 1` holds row `q + 8`'s — i.e. lanes where
+  `laneid & 3 < 2`. `thread-id-a = 1` moves the rows to threads 2
+  and 3 instead. Either way every lane in a quad holds *one row's*
+  four scales, so a `(16, 4) uint8` SFA tile is four byte-aligned
+  u32 loads.
+- With `thread-id-b = 3`, lane `4q + 3` holds column `q`'s four
+  scales. A quad's lanes all hold the *same* row of B, so one lane
+  per quad suffices. Storing `scale_B` transposed as `(8, 4) uint8`
+  makes that lane's load one aligned u32.
+
+The D result is `(A · diag(SFA)) @ (B · diag(SFB))ᵀ + C`, with SFA
+`(16, 4)` (row × block) and SFB `(4, 8)` (block × column) for the 4X
+shape. When in doubt about a mapping, don't guess: the GPU tests in
+`tests/test_gpu_nvfp4.py` poison every *unselected* lane's metadata
+register with the ue4m3 NaN encoding and vary the scales per row and
+per block, so a swapped `byte_id` or `thread_id` fails loudly instead
+of silently.
+
 ## What To Read Next
 
 - [Hopper GEMM](handwritten-gemm.md) — has the canonical
@@ -303,5 +402,7 @@ For Blackwell:
   parameterized over `tile_n`.
 - [Blackwell GEMM](blackwell-gemm.md) — the tcgen05 / TMEM
   variant.
+- `examples/blackwell/nvfp4_gemm.py` — the 16x8x64 NVFP4 tile
+  GEMM this section describes, end to end.
 - `pyptx/wgmma_layout.py` — source of the swizzle → descriptor
   mapping, if you need to go one layer deeper.

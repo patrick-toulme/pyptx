@@ -96,6 +96,8 @@ _TYPE_IMPORTS: dict[str, str] = {
     "f16": "f16", "f16x2": "f16x2", "bf16": "bf16", "bf16x2": "bf16x2",
     "tf32": "tf32", "f32": "f32", "f64": "f64",
     "e4m3": "e4m3", "e5m2": "e5m2", "pred": "pred",
+    "e2m1": "e2m1", "ue4m3": "ue4m3", "ue8m0": "ue8m0",
+    "e2m1x2": "e2m1x2", "e4m3x2": "e4m3x2", "e5m2x2": "e5m2x2",
 }
 
 

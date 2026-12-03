@@ -37,7 +37,7 @@ from pyptx.ir.nodes import (
 )
 from pyptx.reg import NegPred, PipeRef, Reg, RegArray
 from pyptx.smem import MbarrierRef, SharedAlloc, SharedSlice
-from pyptx.types import PtxType
+from pyptx.types import PtxType, e2m1, e2m3, e3m2, e4m3, e5m2, ue4m3, ue8m0
 
 
 # ===================================================================
@@ -96,6 +96,56 @@ def _pred(p: Reg | NegPred | None) -> Predicate | None:
     raise TypeError(f"Expected Reg or NegPred, got {type(p).__name__}")
 
 
+def _check_frag(
+    frag: Any,
+    count: int,
+    dtype_name: str,
+    label: str,
+    allow: set[str] | None = None,
+) -> list[Reg]:
+    """Normalize an mma fragment argument and check its register count.
+
+    Accepts a RegArray or a list/sequence of Reg. Returns the flat list
+    for the operand tuple. ``allow`` widens the accepted declared type
+    (exact ``dtype_name`` match when None) — used for the block-scale
+    fragments, where ptxas accepts any 32-bit register (.b32/.u32/.s32).
+    """
+    allowed = {dtype_name} if allow is None else allow
+    if isinstance(frag, RegArray):
+        regs = [frag[i] for i in range(frag.count)]
+        declared = frag._dtype.name
+    elif isinstance(frag, (list, tuple)):
+        regs = list(frag)
+        declared = None
+    else:
+        raise ValueError(
+            f"mma fragment {label!r} must be a RegArray or a list of "
+            f"registers, got {type(frag).__name__}"
+        )
+    if len(regs) != count:
+        raise ValueError(
+            f"mma fragment {label!r} needs {count} registers for this "
+            f"kind, got {len(regs)}"
+        )
+    if declared is not None and declared not in allowed:
+        raise ValueError(
+            f"mma fragment {label!r} must be .{dtype_name} registers "
+            f"for this kind, got .{declared}"
+        )
+    for r in regs:
+        if not isinstance(r, Reg):
+            raise ValueError(
+                f"mma fragment {label!r} must contain registers, got "
+                f"{type(r).__name__}"
+            )
+        if declared is None and r.dtype.name not in allowed:
+            raise ValueError(
+                f"mma fragment {label!r} must be .{dtype_name} registers "
+                f"for this kind, got .{r.dtype.name} ({r.name})"
+            )
+    return regs
+
+
 def _emit(
     opcode: str,
     modifiers: tuple[str, ...],
@@ -149,6 +199,19 @@ def _emit(
         issues = validate_instruction(inst)
     else:
         issues = validate_or_raise(inst)
+
+    # Family-specific target check: a spec that names an `a`-suffix
+    # target (sm_90a, sm_100a, sm_120a) is only assembled on targets of
+    # that family, so a mismatch is surfaced at trace time (an error in
+    # strict mode). The ptx.inst escape hatch skips it, matching its
+    # advisory-validation contract.
+    if not via_escape_hatch:
+        target = getattr(ctx, "target", None)
+        if target is not None:
+            from pyptx.spec.validate import check_family_target
+            issues = issues + check_family_target(
+                inst, target, getattr(ctx, "ptx_version", None)
+            )
 
     if issues:
         bucket = getattr(ctx, "validation_issues", None)
@@ -1261,6 +1324,215 @@ class _Mma:
 
         operands = (_as_list(d), _as_list(a), _as_list(b), _as_list(c))
         _emit("mma", mods, operands, pred=pred)
+
+    # Legal (kind, scale format) → allowed .scale_vec sizes.
+    # PTX ISA 9.7.16.4 Table 45. mxf4nvf4 + ue8m0 + 4X is PTX ISA 9.1;
+    # everything else is PTX ISA 8.7.
+    _BLOCK_SCALE_COMBOS: dict[str, dict["PtxType", tuple[int, ...]]] = {
+        "mxf4nvf4": {ue4m3: (4,), ue8m0: (2, 4)},
+        "mxf4": {ue8m0: (2,)},
+        "mxf8f6f4": {ue8m0: (1,)},
+    }
+
+    # Fragment shapes per kind: (k, a_regs, b_regs). d and c are always
+    # four .f32; a holds 8 packed e2m1 per .b32 (FP4 kinds, no padding)
+    # or one 8-bit f8/f6 element per byte (mxf8f6f4, central 4 bits for
+    # e2m1); b is half of a.
+    _BLOCK_SCALE_SHAPES: dict[str, tuple[int, int, int]] = {
+        "mxf4nvf4": (64, 4, 2),
+        "mxf4": (64, 4, 2),
+        "mxf8f6f4": (32, 4, 2),
+    }
+
+    # byte-id ranges per .scale_vec size (PTX ISA Table 46): 1X selects
+    # one byte of the scale register, 2X a byte *pair* (0 or 2), and 4X
+    # consumes the whole register (byte-id must be 0).
+    _BYTE_ID_RANGES: dict[int, tuple[int, ...]] = {
+        1: (0, 1, 2, 3),
+        2: (0, 2),
+        4: (0,),
+    }
+
+    def sync_block_scale(
+        self,
+        *,
+        kind: str,
+        scale_vec: int,
+        dtype_a: "PtxType" = e2m1,
+        dtype_b: "PtxType" = e2m1,
+        dtype_scale: "PtxType" = ue4m3,
+        d: Any,
+        a: Any,
+        b: Any,
+        c: Any,
+        scale_a: "Reg",
+        byte_id_a: "int | Reg" = 0,
+        thread_id_a: "int | Reg" = 0,
+        scale_b: "Reg",
+        byte_id_b: "int | Reg" = 0,
+        thread_id_b: "int | Reg" = 0,
+        pred: "Reg | NegPred | None" = None,
+    ) -> None:
+        """Block-scaled warp MMA: the NVFP4 / MX formats on sm_120a
+        and sm_121a.
+
+        Emits ``mma.sync.aligned.{shape}.row.col.kind::{kind}.block_scale
+        .scale_vec::{scale_vec}X.f32.{dtype_a}.{dtype_b}.f32.{dtype_scale}``
+        with the 8-operand list ``d, a, b, c, scale_a, {byte_id_a,
+        thread_id_a}, scale_b, {byte_id_b, thread_id_b}`` (PTX ISA
+        9.7.16.4).
+
+        The shape follows ``kind``: ``m16n8k64`` for the FP4 kinds
+        (eight packed e2m1 per .b32 fragment register), ``m16n8k32``
+        for ``mxf8f6f4``. ``d`` and ``c`` are four .f32 registers,
+        ``a`` four .b32, ``b`` two .b32; ``scale_a``/``scale_b`` are
+        single .b32 registers holding the packed scale factors.
+
+        Legal combinations (PTX ISA Table 45):
+
+        - ``kind="mxf4nvf4"``: ``ue4m3`` scale at ``4X`` (the NVFP4
+          form), or ``ue8m0`` at ``2X`` / ``4X`` (the 4X form needs
+          PTX ISA 9.1 — pass ``version=(9, 1)`` to the kernel);
+        - ``kind="mxf4"``: ``ue8m0`` at ``2X``;
+        - ``kind="mxf8f6f4"``: ``ue8m0`` at ``1X``, with ``dtype_a``/
+          ``dtype_b`` from the f8/f6 set.
+
+        ``byte_id`` selects which byte of the scale register feeds the
+        rows (1X: one byte 0-3; 2X: a byte pair 0 or 2; 4X: must be 0)
+        and ``thread_id`` which lane pair (A: 0 or 1) / lane (B: 0-3)
+        within the quad. Registers are accepted wherever an immediate
+        is, per the ISA.
+
+        Requires target ``sm_120a`` or ``sm_121a`` (or the matching
+        ``sm_120f``/``sm_121f`` family targets from PTX ISA 8.8);
+        tracing for a target outside those families warns (or raises
+        once the strict target check is promoted).
+        """
+        if kind not in self._BLOCK_SCALE_COMBOS:
+            raise ValueError(
+                f"kind must be one of {sorted(self._BLOCK_SCALE_COMBOS)}, "
+                f"got {kind!r}"
+            )
+        if scale_vec not in (1, 2, 4):
+            raise ValueError(
+                f"scale_vec must be 1, 2 or 4 (the .scale_vec::NX size), "
+                f"got {scale_vec!r}"
+            )
+
+        legal_vecs = self._BLOCK_SCALE_COMBOS[kind].get(dtype_scale)
+        if legal_vecs is None:
+            raise ValueError(
+                f"kind={kind!r} does not support scale format "
+                f"{dtype_scale.name!r} (legal: "
+                f"{ {f.name: v for f, v in self._BLOCK_SCALE_COMBOS[kind].items()} }); "
+                f"see PTX ISA Table 45"
+            )
+        if scale_vec not in legal_vecs:
+            raise ValueError(
+                f"kind={kind!r} with scale format {dtype_scale.name!r} "
+                f"supports .scale_vec::"
+                f"{'/'.join(f'{v}X' for v in legal_vecs)}, got {scale_vec}X"
+            )
+
+        # .scale_vec::4X on .ue8m0 with .kind::mxf4nvf4 is PTX ISA 9.1.
+        if kind == "mxf4nvf4" and dtype_scale is ue8m0 and scale_vec == 4:
+            self._require_ptx_version((9, 1), ".scale_vec::4X on .ue8m0 with .kind::mxf4nvf4")
+
+        # A/B element types: fixed .e2m1 for the FP4 kinds; the f8/f6
+        # set for mxf8f6f4 (dtype_a/b default e2m1, valid there too).
+        if kind in ("mxf4", "mxf4nvf4"):
+            for label, dt in (("dtype_a", dtype_a), ("dtype_b", dtype_b)):
+                if dt is not e2m1:
+                    raise ValueError(
+                        f"kind={kind!r} fragments are .e2m1; pass {label}=e2m1 "
+                        f"(got {dt.name})"
+                    )
+        elif dtype_a not in (e2m1, e4m3, e5m2, e3m2, e2m3) or dtype_b not in (
+            e2m1, e4m3, e5m2, e3m2, e2m3,
+        ):
+            raise ValueError(
+                "kind='mxf8f6f4' fragments must be one of "
+                ".e2m1/.e4m3/.e5m2/.e3m2/.e2m3 "
+                f"(got {dtype_a.name} / {dtype_b.name})"
+            )
+
+        shape_k, a_regs, b_regs = self._BLOCK_SCALE_SHAPES[kind]
+        d_regs = _check_frag(d, a_regs, "f32", "d")
+        c_regs = _check_frag(c, a_regs, "f32", "c")
+        a_regs_l = _check_frag(a, a_regs, "b32", "a",
+                               allow={"b32", "u32", "s32"})
+        b_regs_l = _check_frag(b, b_regs, "b32", "b",
+                               allow={"b32", "u32", "s32"})
+
+        for label, scale_reg in (("scale_a", scale_a), ("scale_b", scale_b)):
+            if not isinstance(scale_reg, Reg):
+                raise ValueError(
+                    f"{label} must be a single 32-bit register holding the "
+                    f"packed {dtype_scale.name} factors, got "
+                    f"{type(scale_reg).__name__}"
+                )
+            if scale_reg.dtype.bits != 32:
+                raise ValueError(
+                    f"{label} must be a 32-bit register (packed "
+                    f"{dtype_scale.name} factors), got .{scale_reg.dtype.name}"
+                )
+
+        for label, tid, is_a in (
+            ("byte_id_a", byte_id_a, True),
+            ("thread_id_a", thread_id_a, True),
+            ("byte_id_b", byte_id_b, False),
+            ("thread_id_b", thread_id_b, False),
+        ):
+            if isinstance(tid, int):
+                if is_a and label.startswith("thread"):
+                    if tid not in (0, 1):
+                        raise ValueError(
+                            f"{label} selects the lane pair within the quad "
+                            f"(0 or 1), got {tid}"
+                        )
+                elif label.startswith("byte"):
+                    if tid not in self._BYTE_ID_RANGES[scale_vec]:
+                        raise ValueError(
+                            f"{label}={tid} invalid for .scale_vec::{scale_vec}X "
+                            f"(legal: {self._BYTE_ID_RANGES[scale_vec]})"
+                        )
+                elif tid not in (0, 1, 2, 3):
+                    raise ValueError(
+                        f"{label} selects a lane in the quad (0-3), got {tid}"
+                    )
+
+        mods = (
+            ".sync", ".aligned",
+            f".m16n8k{shape_k}",
+            ".row", ".col",
+            f".kind::{kind}",
+            ".block_scale",
+            f".scale_vec::{scale_vec}X",
+            ".f32", dtype_a.ptx, dtype_b.ptx, ".f32", dtype_scale.ptx,
+        )
+        operands = (
+            d_regs, a_regs_l, b_regs_l, c_regs,
+            scale_a, [byte_id_a, thread_id_a],
+            scale_b, [byte_id_b, thread_id_b],
+        )
+        _emit("mma", mods, operands, pred=pred)
+
+    @staticmethod
+    def _require_ptx_version(needed: tuple[int, int], feature: str) -> None:
+        """Raise if the kernel's PTX version predates ``needed``."""
+        from pyptx._trace import get_ctx
+
+        try:
+            ctx = get_ctx()
+        except RuntimeError:
+            return
+        version = getattr(ctx, "ptx_version", None)
+        if version is not None and version < needed:
+            raise ValueError(
+                f"{feature} requires PTX ISA {needed[0]}.{needed[1]}; this "
+                f"kernel targets PTX {version[0]}.{version[1]}. Create the "
+                f"kernel with version=({needed[0]}, {needed[1]})."
+            )
 
 
 mma = _Mma()
@@ -3740,24 +4012,87 @@ def cvt(
     dst_type: PtxType,
     src_type: PtxType,
     dst: Reg,
-    src: Any,
+    src: Any = None,
     *,
     rounding: str | None = None,
     ftz: bool = False,
     sat: bool = False,
+    satfinite: bool = False,
+    relu: bool = False,
+    hi: Any = None,
+    lo: Any = None,
     pred: Reg | NegPred | None = None,
 ) -> None:
-    """Emit cvt[.rnd][.ftz][.sat].{dst_type}.{src_type} dst, src;"""
+    """Emit cvt[.rnd][.ftz][.sat|.satfinite][.relu].{dst_type}.{src_type}.
+
+    Two call shapes:
+
+    - Single source (the classic form)::
+
+        ptx.cvt(f32, s32, d, a, rounding="rn")
+
+    - Packed two-source form for the FP4/FP8 pairs — pass ``hi`` and
+      ``lo`` instead of ``src``::
+
+        ptx.cvt(e2m1x2, f32, d, hi=a, lo=b, rounding="rn", satfinite=True)
+
+      PTX stores the value converted from ``a`` in the **upper** half
+      of ``d`` and ``b`` in the lower half — easy to get backwards, so
+      the arguments are named ``hi``/``lo``. ``cvt.rn.satfinite
+      .e2m1x2.f32 d, a, b`` writes a .b8 register; ``.e4m3x2`` a .b16.
+
+    ``satfinite`` saturates to the destination format's finite range
+    (e.g. ±6 for e2m1, ±448 for e4m3); ``relu`` clamps negatives to
+    zero after conversion. The expansion direction keeps a single
+    source: ``cvt.rn.f16x2.e2m1x2 d, a`` unpacks a .b8 into two f16 in
+    a .b32 destination.
+    """
+    if (hi is None) != (lo is None):
+        raise ValueError(
+            "cvt packed form needs both hi= and lo= (the two fp32 "
+            "sources); got "
+            + ("hi without lo" if lo is None else "lo without hi")
+        )
+    if src is None and hi is None:
+        raise ValueError(
+            "cvt needs a source: pass src (single source) or hi= and lo= "
+            "(packed two-source form)"
+        )
+    if src is not None and hi is not None:
+        raise ValueError(
+            "cvt takes either src= (single source) or hi=/lo= (packed "
+            "two-source form), not both"
+        )
+
+    two_source = hi is not None
     mods: list[str] = []
     if rounding is not None:
         mods.append(f".{rounding}")
+    # Modifier order differs by destination family: the packed FP4/FP8
+    # forms write [.satfinite][.relu] after the rounding (PTX ISA
+    # 9.5 cvt grammar, f8x2type/f4x2type/f6x2type lines), while the
+    # .f16/.bf16 destinations write [.relu][.satfinite].
+    packed_dst = dst_type.name.endswith("x2") and dst_type.name.startswith(
+        ("e2m1", "e2m3", "e3m2", "e4m3", "e5m2", "ue5m3", "ue8m0")
+    )
+    if packed_dst:
+        if satfinite:
+            mods.append(".satfinite")
+        if relu:
+            mods.append(".relu")
+    else:
+        if relu:
+            mods.append(".relu")
+        if satfinite:
+            mods.append(".satfinite")
     if ftz:
         mods.append(".ftz")
     if sat:
         mods.append(".sat")
     mods.append(dst_type.ptx)
     mods.append(src_type.ptx)
-    _emit("cvt", tuple(mods), (dst, src), pred=pred)
+    operands = (dst, hi, lo) if two_source else (dst, src)
+    _emit("cvt", tuple(mods), operands, pred=pred)
 
 
 def ld(
@@ -4556,7 +4891,7 @@ def _codegen_setp(inst: Instruction, cg: Any) -> str | None:
 
 
 def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
-    if inst.opcode != "cvt" or len(inst.operands) != 2:
+    if inst.opcode != "cvt" or len(inst.operands) not in (2, 3):
         return None
     mods = list(inst.modifiers)
     if len(mods) < 2:
@@ -4571,12 +4906,18 @@ def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
     rounding = None
     ftz = False
     sat = False
+    satfinite = False
+    relu = False
     for m in extras:
         s = _strip_dot(m)
         if s == "ftz":
             ftz = True
         elif s == "sat":
             sat = True
+        elif s == "satfinite":
+            satfinite = True
+        elif s == "relu":
+            relu = True
         else:
             rounding = s
     extra_kwargs: list[str] = []
@@ -4586,7 +4927,20 @@ def _codegen_cvt(inst: Instruction, cg: Any) -> str | None:
         extra_kwargs.append("ftz=True")
     if sat:
         extra_kwargs.append("sat=True")
+    if satfinite:
+        extra_kwargs.append("satfinite=True")
+    if relu:
+        extra_kwargs.append("relu=True")
     extra_str = (", " + ", ".join(extra_kwargs)) if extra_kwargs else ""
+    if len(inst.operands) == 3:
+        # Packed two-source form: PTX puts operand a (hi) in the upper
+        # half of d.
+        return (
+            f"ptx.cvt({dst_t}, {src_t}, {cg.operand(inst.operands[0])}, "
+            f"hi={cg.operand(inst.operands[1])}, "
+            f"lo={cg.operand(inst.operands[2])}"
+            f"{extra_str}{_pred_suffix(inst, cg)})"
+        )
     return (
         f"ptx.cvt({dst_t}, {src_t}, {cg.operand(inst.operands[0])}, "
         f"{cg.operand(inst.operands[1])}{extra_str}{_pred_suffix(inst, cg)})"
@@ -5009,6 +5363,53 @@ def _register_wrapper_overloads() -> None:
         description="tcgen05.mma (Blackwell)",
         since_version=(8, 7),
         arch="sm_100a",
+    ))
+
+    # mma.sync with .kind::mxf4 / .kind::mxf4nvf4 / .kind::mxf8f6f4 +
+    # .block_scale (warp-scope block-scaled MMA, NVFP4/MX formats).
+    # The classic mma base spec covers the 4-operand forms; this
+    # overload covers the 8-operand block-scaled ones. Per PTX ISA
+    # 9.7.16.4: shape m16n8k64 for the FP4 kinds, m16n8k32 for
+    # mxf8f6f4; .scale_vec_size is optional in the grammar (implied 2X
+    # for mxf4, 1X for mxf8f6f4) but the typed wrapper always emits it
+    # explicitly. Requires sm_120a or sm_121a (the sm_120f/sm_121f
+    # family targets from PTX ISA 8.8). The sm_121a span is verified on
+    # GB10 hardware: ptxas 13.0+ assembles every form for sm_121a and
+    # the block-scaled tensor cores execute with correct numerics.
+    register_overload(InstructionSpec(
+        opcode="mma",
+        modifier_groups=(
+            ModifierGroup("sync", (".sync",), required=True),
+            ModifierGroup("aligned", (".aligned",), required=True),
+            ModifierGroup("shape", (".m16n8k32", ".m16n8k64"), required=True),
+            ModifierGroup("alayout", (".row",), required=True),
+            ModifierGroup("blayout", (".col",), required=True),
+            ModifierGroup("kind", (
+                ".kind::mxf4", ".kind::mxf4nvf4", ".kind::mxf8f6f4",
+            ), required=True),
+            ModifierGroup("block_scale", (".block_scale",), required=True),
+            ModifierGroup("scale_vec", (
+                ".scale_vec::1X", ".scale_vec::2X", ".scale_vec::4X",
+            )),
+            ModifierGroup("dtype_d", (".f32",), required=True),
+            ModifierGroup("dtype_a", (
+                ".e2m1", ".e4m3", ".e5m2", ".e3m2", ".e2m3",
+            ), required=True),
+            ModifierGroup("dtype_b", (
+                ".e2m1", ".e4m3", ".e5m2", ".e3m2", ".e2m3",
+            ), required=True),
+            ModifierGroup("dtype_c", (".f32",), required=True),
+            ModifierGroup("scale_type", (".ue8m0", ".ue4m3"), required=True),
+        ),
+        operand_pattern=(
+            "d, a, b, c, scaleAData, {byteIdA, threadIdA}, "
+            "scaleBData, {byteIdB, threadIdB}"
+        ),
+        min_operands=8,
+        max_operands=8,
+        description="Block-scaled warp MMA: NVFP4/MX formats (sm_120a/sm_121a)",
+        since_version=(8, 7),
+        arch=("sm_120a", "sm_121a"),
     ))
 
 
