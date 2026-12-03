@@ -23,8 +23,8 @@ from __future__ import annotations
 import functools
 
 
-@functools.lru_cache(maxsize=1)
-def detect_arch() -> str:
+@functools.lru_cache(maxsize=4)
+def detect_arch(family_specific: bool = False) -> str:
     """Return the PTX arch string matching the first available CUDA device.
 
     Examples:
@@ -32,6 +32,14 @@ def detect_arch() -> str:
         ``"sm_89"`` (L40 / RTX 40xx),  ``"sm_90a"`` (H100, H200),
         ``"sm_100a"`` (B200, GB200),  ``"sm_120"`` (RTX Pro 6000
         Blackwell, RTX 50xx).
+
+    With ``family_specific=True``, workstation Blackwell maps to the
+    family-specific ``sm_120a`` / ``sm_121a`` targets instead, which
+    unlock the NVFP4 feature set (block-scaled ``mma.sync``, FP4
+    ``cvt``). The ``arch="auto"`` default keeps plain ``sm_120`` — the
+    safe default for kernels that don't need family features; the
+    family check in spec validation warns when a family-only
+    instruction is traced for the plain target.
 
     Cached after first call (the GPU on a process doesn't change).
 
@@ -49,8 +57,11 @@ def detect_arch() -> str:
     cap = major * 10 + minor
     # Datacenter Hopper / Blackwell get the ``a`` suffix to unlock
     # wgmma / tcgen05 / TMA. Workstation Blackwell (sm_120) doesn't
-    # ship those, so plain ``sm_120`` is correct.
+    # ship those, so plain ``sm_120`` is correct — unless the caller
+    # explicitly asks for the family-specific target (NVFP4 et al).
     if cap in (90, 100, 101):
+        return f"sm_{cap}a"
+    if family_specific and cap in (120, 121):
         return f"sm_{cap}a"
     return f"sm_{cap}"
 

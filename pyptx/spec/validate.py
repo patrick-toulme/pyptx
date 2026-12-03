@@ -543,6 +543,47 @@ def _error_count(issues: Iterable[ValidationIssue]) -> int:
     return sum(1 for i in issues if i.severity == "error")
 
 
+def _pick_best_spec(
+    inst: Instruction,
+    spec_table: dict[str, InstructionSpec] | None = None,
+) -> tuple[InstructionSpec | None, list[ValidationIssue]]:
+    """Return ``(best_spec, issues)`` for ``inst``.
+
+    The best spec is the one yielding the fewest error-severity issues.
+    Returns ``(None, [unknown-opcode-warning])`` when the opcode has no
+    spec at all.
+    """
+    if spec_table is None:
+        candidate_specs = get_specs(inst.opcode)
+    else:
+        candidate_specs = []
+        base = spec_table.get(inst.opcode)
+        if base is not None:
+            candidate_specs.append(base)
+        candidate_specs.extend(_OVERLOADS.get(inst.opcode, ()))
+
+    if not candidate_specs:
+        return None, [ValidationIssue(
+            instruction=inst,
+            message=f"Unknown opcode: {inst.opcode!r}",
+            severity="warning",
+        )]
+
+    best: tuple[InstructionSpec, list[ValidationIssue]] | None = None
+    best_errors: int | None = None
+    for spec in candidate_specs:
+        issues = _validate_against(inst, spec)
+        n_err = _error_count(issues)
+        if best is None or n_err < best_errors:
+            best = (spec, issues)
+            best_errors = n_err
+            if n_err == 0:
+                break
+
+    assert best is not None
+    return best
+
+
 def validate_instruction(
     inst: Instruction,
     spec_table: dict[str, InstructionSpec] | None = None,
@@ -556,34 +597,8 @@ def validate_instruction(
     If ``spec_table`` is supplied, it overrides the global base table but
     overload entries from this module are still consulted.
     """
-    if spec_table is None:
-        candidate_specs = get_specs(inst.opcode)
-    else:
-        candidate_specs = []
-        base = spec_table.get(inst.opcode)
-        if base is not None:
-            candidate_specs.append(base)
-        candidate_specs.extend(_OVERLOADS.get(inst.opcode, ()))
-
-    if not candidate_specs:
-        return [ValidationIssue(
-            instruction=inst,
-            message=f"Unknown opcode: {inst.opcode!r}",
-            severity="warning",
-        )]
-
-    best: list[ValidationIssue] | None = None
-    best_errors = None
-    for spec in candidate_specs:
-        issues = _validate_against(inst, spec)
-        n_err = _error_count(issues)
-        if best is None or n_err < best_errors:
-            best = issues
-            best_errors = n_err
-            if n_err == 0:
-                break
-
-    return best or []
+    _, issues = _pick_best_spec(inst, spec_table)
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -704,3 +719,129 @@ def validate_or_raise(inst: Instruction) -> list[ValidationIssue]:
         )
 
     return issues
+
+
+# ---------------------------------------------------------------------------
+# Family-specific target check
+#
+# A spec may name an ``a``-suffix target (``sm_90a``, ``sm_100a``,
+# ``sm_120a``). Such features exist only on that family: assembling them
+# for a plain ``sm_120`` module is rejected by ptxas. The check below
+# surfaces that mismatch at trace time instead.
+#
+# The check is a *strict-mode error* by default: a family mismatch is
+# almost certainly a bug. ``set_family_target_check_error(False)``
+# downgrades it to a warning if a legacy corpus needs to keep tracing.
+# ---------------------------------------------------------------------------
+
+
+class FamilyTargetWarning(UserWarning):
+    """A family-specific feature is used on a target that lacks it.
+
+    Example: ``mma.sync`` with ``.kind::mxf4nvf4`` (spec arch
+    ``sm_120a``) traced for a plain ``sm_120`` module. Raised as a
+    :class:`PtxValidationError` in strict mode unless
+    :func:`set_family_target_check_error(False)` restored the lenient
+    warning behavior.
+    """
+
+
+_family_target_as_error: bool = True
+
+
+def set_family_target_check_error(enabled: bool) -> None:
+    """Control whether the family-target check is an error or a warning.
+
+    The default is ``True``: a family-specific feature on a target that
+    lacks it is a strict-mode exception (and a plain error-severity
+    issue otherwise), matching the other error-severity validation
+    behavior. Pass ``False`` to downgrade mismatches to
+    :class:`FamilyTargetWarning` — the pre-step-7 lenient behavior.
+    """
+    global _family_target_as_error
+    _family_target_as_error = bool(enabled)
+
+
+def family_target_check_is_error() -> bool:
+    return _family_target_as_error
+
+
+def target_supports_family_feature(
+    required: str | tuple[str, ...],
+    target: str,
+    ptx_version: tuple[int, int] | None = None,
+) -> bool:
+    """True if ``target`` supports a feature whose spec requires ``required``.
+
+    ``required`` names family-specific target(s) like ``"sm_120a"`` (a
+    tuple lists every family the feature spans). The feature is
+    available on:
+
+    * any exact ``a`` target in ``required``;
+    * the family target of the same generation (``sm_120f``) from PTX
+      ISA 8.8, where NVIDIA generalized the family-specific features.
+
+    A plain (non-``a``) ``required`` is not a family restriction — it
+    records a minimum generation, which every later target satisfies —
+    so this returns True (nothing family-specific to check).
+    """
+    if isinstance(required, str):
+        required = (required,)
+    for req in required:
+        if not req.endswith("a"):
+            return True  # plain arch: minimum generation, not family-specific
+        if target == req:
+            return True
+        if target == f"{req[:-1]}f" and (ptx_version is None or ptx_version >= (8, 8)):
+            return True
+    return False
+
+
+def check_family_target(
+    inst: Instruction,
+    target: str | None,
+    ptx_version: tuple[int, int] | None = None,
+) -> list[ValidationIssue]:
+    """Check the best-matching spec's ``arch`` against the module target.
+
+    Returns issues (empty when fine). A mismatch is a
+    :class:`FamilyTargetWarning` (with a warning-severity issue) — or a
+    strict-mode :class:`PtxValidationError` once
+    :func:`set_family_target_check_error` has been enabled. Skips
+    silently when the opcode has no spec, the match itself has errors
+    (already reported by the ordinary validation), or ``target`` is
+    unknown (no module being traced).
+    """
+    if target is None:
+        return []
+
+    spec, match_issues = _pick_best_spec(inst)
+    if spec is None or spec.arch is None:
+        return []
+    if _error_count(match_issues) > 0:
+        # The instruction doesn't match this spec cleanly; the ordinary
+        # validation path already reports why. Don't pile on.
+        return []
+
+    if target_supports_family_feature(spec.arch, target, ptx_version):
+        return []
+
+    issue = ValidationIssue(
+        instruction=inst,
+        message=(
+            f"{inst.opcode}{''.join(inst.modifiers)} requires target "
+            f"{', '.join(spec.arch) if isinstance(spec.arch, tuple) else spec.arch} "
+            f"but the module targets {target!r}"
+        ),
+        severity="error" if _family_target_as_error else "warning",
+    )
+
+    if _family_target_as_error and _strict_mode:
+        raise PtxValidationError([issue], user_frame=_find_user_frame())
+
+    warnings.warn(
+        str(issue),
+        FamilyTargetWarning,
+        stacklevel=3,
+    )
+    return [issue]
