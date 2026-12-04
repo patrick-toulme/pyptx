@@ -1352,7 +1352,7 @@ def kernel(
     cluster: tuple[int, int, int] = (1, 1, 1),
     smem: int = 0,
     raw_params: Sequence[tuple[str, str]] | None = None,
-    extern_smem: bool = False,
+    extern_smem: bool | str = False,
     reqntid: tuple[int, ...] | None = None,
     raw_directives: Sequence[tuple[str, tuple]] | None = None,
 ) -> Kernel | Callable[[Callable], Kernel]:
