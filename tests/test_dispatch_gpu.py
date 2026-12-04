@@ -144,7 +144,7 @@ class _Device:
         argvals = (ctypes.c_uint64 * len(params))(*params)
         args = (ctypes.c_void_p * len(params))(
             *(
-                ctypes.cast(ctypes.byref(argvals[i]), ctypes.c_void_p)
+                ctypes.c_void_p(ctypes.addressof(argvals) + 8 * i)
                 for i in range(len(params))
             )
         )

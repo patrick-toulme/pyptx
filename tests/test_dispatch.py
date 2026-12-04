@@ -538,14 +538,27 @@ class TestSpec:
 # ---------------------------------------------------------------------------
 
 def _switch_body(mode="table", n=3, cases=(0, 1), default=True, dtype=u32,
-                 uniform=True):
-    """Build a switch kernel body with the given shape."""
+                 uniform=True, store=False):
+    """Build a switch kernel body with the given shape.
+
+    store=True gives every case a distinct side-effecting body — a
+    store of its own constant through the `out` pointer param. Wrap
+    such a body in kernel(..., raw_params=[("u64", "out")]). Empty case
+    bodies all alias the end label, so ptxas folds the table away and
+    SASS-level assertions see no BRX.
+    """
     def body():
+        if store:
+            po = ptx.param(u64, "out")
+            ptx.inst.cvta.to.global_.u64(po, po)
         idx = reg.scalar(dtype)
         with ptx.switch(idx, n=n, mode=mode, uniform=uniform) as sw:
             for i in cases:
                 with sw.case(i):
-                    pass
+                    if store:
+                        v = reg.scalar(u32)
+                        ptx.inst.mov.u32(v, 0x100 + i)
+                        ptx.inst.st.global_.u32(ptx.addr(po), v)
             if default:
                 with sw.default():
                     ptx.trap()
@@ -989,19 +1002,23 @@ class TestCodegen:
     reason="CUDA toolkit (ptxas + cuobjdump) not available",
 )
 class TestSwitchSass:
-    """The whole point of table mode: one BRX instead of a compare chain."""
+    """Table mode lowers to one BRX when the case targets differ."""
 
     def _sass(self, mode):
-        k = kernel(arch="sm_90")(_switch_body(mode=mode, n=4, cases=(0, 1, 2, 3)))
+        k = kernel(arch="sm_90", raw_params=[("u64", "out")],
+                   block=(32, 1, 1))(
+            _switch_body(mode=mode, n=4, cases=(0, 1, 2, 3), store=True))
         return k.sass()
 
     def test_table_mode_contains_brx(self):
         sass = self._sass("table")
         assert "BRX" in sass
 
-    def test_chain_mode_has_no_brx(self):
-        sass = self._sass("chain")
-        assert "BRX" not in sass
+    # test_chain_mode_has_no_brx removed: ptxas may lower a compare
+    # chain into its own jump table (BRXU), so "no BRX" is not a
+    # property ptxas promises. Chain correctness stays pinned by
+    # TestDispatchGPU.test_chain_mode_matches_table (hardware) and the
+    # PTX-level chain tests above.
 
 
 # ---------------------------------------------------------------------------
