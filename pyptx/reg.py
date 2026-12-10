@@ -398,6 +398,17 @@ def _prefix_for(dtype: PtxType) -> str:
     return _REG_PREFIX.get(dtype.name, "%r")
 
 
+def _require_register_dtype(dtype: PtxType) -> None:
+    """Reject types that PTX registers cannot hold."""
+    if dtype.name == "e2m1":
+        raise ValueError(
+            "PTX registers never hold a lone e2m1: a .b32 register holds "
+            "eight packed e2m1 and a .b8 holds two. Allocate a b8/b32 "
+            "register instead and keep e2m1 for instruction modifiers "
+            "(cvt.e2m1x2, mma.sync kind::mxf4nvf4 fragments)."
+        )
+
+
 def array(dtype: PtxType, count: int, name: str | None = None) -> RegArray:
     """Allocate an array of registers.
 
@@ -448,6 +459,7 @@ def array(dtype: PtxType, count: int, name: str | None = None) -> RegArray:
             arr_idx = ctx.alloc_reg_name(prefix + "_arr")
             base = f"{prefix}arr{arr_idx}_"
 
+    _require_register_dtype(dtype)
     scalar_type = ScalarType.from_ptx(dtype.ptx)
     ctx.emit_reg_decl(RegDecl(type=scalar_type, name=base, count=count))
     return RegArray(base, count, dtype)
@@ -499,6 +511,7 @@ def scalar(
         idx = int(reg_name[2:])
         _ensure_pred_decl(ctx, idx + 1)
     else:
+        _require_register_dtype(dtype)
         scalar_type = ScalarType.from_ptx(dtype.ptx)
         ctx.emit_reg_decl(RegDecl(type=scalar_type, name=reg_name))
 
@@ -1262,6 +1275,7 @@ def alloc(dtype: PtxType) -> Reg:
     idx = ctx.alloc_reg_name(prefix)
     reg_name = f"{prefix}{idx}"
 
+    _require_register_dtype(dtype)
     scalar_type = ScalarType.from_ptx(dtype.ptx)
     ctx.emit_reg_decl(RegDecl(type=scalar_type, name=reg_name))
     return Reg(reg_name, dtype)
@@ -1290,6 +1304,7 @@ def alloc_array(dtype: PtxType, count: int) -> RegArray:
     arr_idx = ctx.alloc_reg_name(prefix + "_arr")
     base = f"{prefix}arr{arr_idx}_"
 
+    _require_register_dtype(dtype)
     scalar_type = ScalarType.from_ptx(dtype.ptx)
     ctx.emit_reg_decl(RegDecl(type=scalar_type, name=base, count=count))
     return RegArray(base, count, dtype)

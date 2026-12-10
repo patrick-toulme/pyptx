@@ -654,7 +654,7 @@ class Kernel:
 
         force_dynamic_trace = self._smem > 48 * 1024
         while True:
-            with trace_scope(ptx_version=self._version) as ctx:
+            with trace_scope(ptx_version=self._version, target=self._arch) as ctx:
                 # If the user declared smem > 48KB, or a prior trace
                 # discovered that this kernel needs >48KB, activate
                 # dynamic mode BEFORE tracing so all smem allocs use

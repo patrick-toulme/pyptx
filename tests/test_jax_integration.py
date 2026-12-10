@@ -27,6 +27,27 @@ from pyptx.cache import CubinCache, CacheKey, CacheEntry
 from pyptx.specs import unify_envs
 
 
+def _device_cc() -> tuple[int, int] | None:
+    """Compute capability of the first CUDA device, or None."""
+    from pyptx._arch import _query_compute_capability
+    return _query_compute_capability()
+
+
+_CC = _device_cc()
+
+# Every TestJaxLowering kernel is declared arch="sm_90a". The skip is
+# keyed to that declared target, not to the instruction bodies: ptxas
+# emits an sm_90a cubin from the target alone, and a foreign family
+# rejects it at cuModuleLoadData (CUDA_ERROR_NO_BINARY_FOR_GPU) even
+# for an instruction-trivial kernel — so on a GPU of another family,
+# skip. CPU-only machines keep running these: without a device the
+# cubin step is skipped there.
+_SM90A_REQUIRED = pytest.mark.skipif(
+    jax.default_backend() == "gpu" and (_CC is None or _CC[0] != 9),
+    reason=f"sm_90a kernels need a Hopper GPU; device cc is {_CC}",
+)
+
+
 # ---------------------------------------------------------------------------
 # Tile / Layout primitives
 # ---------------------------------------------------------------------------
@@ -143,6 +164,7 @@ class TestKernelWithSpecs:
 # Kernel.__call__ → HLO custom_call lowering
 # ---------------------------------------------------------------------------
 
+@_SM90A_REQUIRED
 class TestJaxLowering:
     def test_custom_call_in_hlo(self):
         @kernel(

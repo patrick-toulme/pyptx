@@ -82,6 +82,28 @@ f64 = PtxType("f64", 64)
 e4m3 = PtxType("e4m3", 8)
 e5m2 = PtxType("e5m2", 8)
 
+# -- FP4 and block-scale formats (Blackwell sm_120a) --------------------------
+#
+# e2m1 is the NVFP4 element type. PTX registers never hold a lone e2m1:
+# a .b32 register holds eight of them (mma.sync fragments, ldmatrix) and
+# a .b8 holds two (the cvt.e2m1x2 destination). The type exists for
+# instruction modifiers and spec validation, not for reg.scalar().
+e2m1 = PtxType("e2m1", 4)
+# 6-bit formats: the f6 slots of the mxf8f6f4 kind (and cvt f6x2 forms).
+e2m3 = PtxType("e2m3", 6)
+e3m2 = PtxType("e3m2", 6)
+# Scale formats: unsigned 8-bit elements that live packed four-to-a-.b32
+# in the block-scaled mma.sync scale operands.
+ue4m3 = PtxType("ue4m3", 8)
+ue8m0 = PtxType("ue8m0", 8)
+
+# -- Packed FP8/FP4 pairs (cvt sources/destinations) --------------------------
+# cvt.rn.satfinite.e2m1x2.f32 writes a .b8 register holding two e2m1;
+# cvt.rn.satfinite.e4m3x2.f32 writes a .b16 holding two e4m3.
+e2m1x2 = PtxType("e2m1x2", 8)
+e4m3x2 = PtxType("e4m3x2", 16)
+e5m2x2 = PtxType("e5m2x2", 16)
+
 # -- Predicate --------------------------------------------------------------
 pred = PtxType("pred", 1)
 
@@ -92,6 +114,9 @@ _BY_NAME: dict[str, PtxType] = {t.name: t for t in [
     s8, s16, s32, s64,
     f16, f16x2, bf16, bf16x2, tf32, f32, f64,
     e4m3, e5m2,
+    e2m1, e2m3, e3m2,
+    ue4m3, ue8m0,
+    e2m1x2, e4m3x2, e5m2x2,
     pred,
 ]}
 
