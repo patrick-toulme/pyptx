@@ -58,7 +58,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x7fba5d7dfa00>`
+- Value: `<built-in method index of tuple object at 0x735a3b86d4e0>`
 
 Return first index of value.
 
@@ -68,7 +68,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x7fba5d7dfa00>`
+- Value: `<built-in method count of tuple object at 0x735a3b86d4e0>`
 
 Return number of occurrences of value.
 
@@ -93,7 +93,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x5562ac422a30>`
+- Value: `<built-in method index of tuple object at 0x636a0f778910>`
 
 Return first index of value.
 
@@ -103,7 +103,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x5562ac422a30>`
+- Value: `<built-in method count of tuple object at 0x636a0f778910>`
 
 Return number of occurrences of value.
 
@@ -128,7 +128,7 @@ If the argument is a tuple, the return value is the same object.
 
 - Kind: `attribute`
 
-- Value: `<built-in method index of tuple object at 0x5562ac453bc0>`
+- Value: `<built-in method index of tuple object at 0x636a0f893550>`
 
 Return first index of value.
 
@@ -138,7 +138,7 @@ Raises ValueError if the value is not present.
 
 - Kind: `attribute`
 
-- Value: `<built-in method count of tuple object at 0x5562ac453bc0>`
+- Value: `<built-in method count of tuple object at 0x636a0f893550>`
 
 Return number of occurrences of value.
 

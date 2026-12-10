@@ -505,6 +505,14 @@ Examples:
     ``"sm_100a"`` (B200, GB200),  ``"sm_120"`` (RTX Pro 6000
     Blackwell, RTX 50xx).
 
+With ``family_specific=True``, workstation Blackwell maps to the
+family-specific ``sm_120a`` / ``sm_121a`` targets instead, which
+unlock the NVFP4 feature set (block-scaled ``mma.sync``, FP4
+``cvt``). The ``arch="auto"`` default keeps plain ``sm_120`` — the
+safe default for kernels that don't need family features; the
+family check in spec validation warns when a family-only
+instruction is traced for the plain target.
+
 Cached after first call (the GPU on a process doesn't change).
 
 Raises:
@@ -516,7 +524,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7ef957175bc0>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x735a3bd75a60>`
 
 Report cache statistics
 
@@ -524,6 +532,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7ef957175bc0>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x735a3bd75a60>`
 
 Clear the cache and cache statistics

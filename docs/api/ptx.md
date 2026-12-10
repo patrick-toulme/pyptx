@@ -832,6 +832,45 @@ For Blackwell tcgen05 MMA, use :meth:`_Tcgen05.mma` instead.
 
 No docstring yet.
 
+#### `sync_block_scale(*, kind: 'str', scale_vec: 'int', dtype_a: "'PtxType'" = e2m1, dtype_b: "'PtxType'" = e2m1, dtype_scale: "'PtxType'" = ue4m3, d: 'Any', a: 'Any', b: 'Any', c: 'Any', scale_a: "'Reg'", byte_id_a: "'int | Reg'" = 0, thread_id_a: "'int | Reg'" = 0, scale_b: "'Reg'", byte_id_b: "'int | Reg'" = 0, thread_id_b: "'int | Reg'" = 0, pred: "'Reg | NegPred | None'" = None) -> 'None'`
+
+- Kind: `method`
+
+Block-scaled warp MMA: the NVFP4 / MX formats on sm_120a
+and sm_121a.
+
+Emits ``mma.sync.aligned.{shape}.row.col.kind::{kind}.block_scale
+.scale_vec::{scale_vec}X.f32.{dtype_a}.{dtype_b}.f32.{dtype_scale}``
+with the 8-operand list ``d, a, b, c, scale_a, {byte_id_a,
+thread_id_a}, scale_b, {byte_id_b, thread_id_b}`` (PTX ISA
+9.7.16.4).
+
+The shape follows ``kind``: ``m16n8k64`` for the FP4 kinds
+(eight packed e2m1 per .b32 fragment register), ``m16n8k32``
+for ``mxf8f6f4``. ``d`` and ``c`` are four .f32 registers,
+``a`` four .b32, ``b`` two .b32; ``scale_a``/``scale_b`` are
+single .b32 registers holding the packed scale factors.
+
+Legal combinations (PTX ISA Table 45):
+
+- ``kind="mxf4nvf4"``: ``ue4m3`` scale at ``4X`` (the NVFP4
+  form), or ``ue8m0`` at ``2X`` / ``4X`` (the 4X form needs
+  PTX ISA 9.1 — pass ``version=(9, 1)`` to the kernel);
+- ``kind="mxf4"``: ``ue8m0`` at ``2X``;
+- ``kind="mxf8f6f4"``: ``ue8m0`` at ``1X``, with ``dtype_a``/
+  ``dtype_b`` from the f8/f6 set.
+
+``byte_id`` selects which byte of the scale register feeds the
+rows (1X: one byte 0-3; 2X: a byte pair 0 or 2; 4X: must be 0)
+and ``thread_id`` which lane pair (A: 0 or 1) / lane (B: 0-3)
+within the quad. Registers are accepted wherever an immediate
+is, per the ISA.
+
+Requires target ``sm_120a`` or ``sm_121a`` (or the matching
+``sm_120f``/``sm_121f`` family targets from PTX ISA 8.8);
+tracing for a target outside those families warns (or raises
+once the strict target check is promoted).
+
 <a id="cp"></a>
 
 ## `cp`
@@ -1720,10 +1759,32 @@ Emit setp.{cmp_op}.{dtype} pred_out, a, b;
 - Kind: `function`
 
 ```python
-cvt(dst_type: 'PtxType', src_type: 'PtxType', dst: 'Reg', src: 'Any', *, rounding: 'str | None' = None, ftz: 'bool' = False, sat: 'bool' = False, pred: 'Reg | NegPred | None' = None) -> 'None'
+cvt(dst_type: 'PtxType', src_type: 'PtxType', dst: 'Reg', src: 'Any' = None, *, rounding: 'str | None' = None, ftz: 'bool' = False, sat: 'bool' = False, satfinite: 'bool' = False, relu: 'bool' = False, hi: 'Any' = None, lo: 'Any' = None, pred: 'Reg | NegPred | None' = None) -> 'None'
 ```
 
-Emit cvt[.rnd][.ftz][.sat].{dst_type}.{src_type} dst, src;
+Emit cvt[.rnd][.ftz][.sat|.satfinite][.relu].{dst_type}.{src_type}.
+
+Two call shapes:
+
+- Single source (the classic form)::
+
+    ptx.cvt(f32, s32, d, a, rounding="rn")
+
+- Packed two-source form for the FP4/FP8 pairs — pass ``hi`` and
+  ``lo`` instead of ``src``::
+
+    ptx.cvt(e2m1x2, f32, d, hi=a, lo=b, rounding="rn", satfinite=True)
+
+  PTX stores the value converted from ``a`` in the **upper** half
+  of ``d`` and ``b`` in the lower half — easy to get backwards, so
+  the arguments are named ``hi``/``lo``. ``cvt.rn.satfinite
+  .e2m1x2.f32 d, a, b`` writes a .b8 register; ``.e4m3x2`` a .b16.
+
+``satfinite`` saturates to the destination format's finite range
+(e.g. ±6 for e2m1, ±448 for e4m3); ``relu`` clamps negatives to
+zero after conversion. The expansion direction keeps a single
+source: ``cvt.rn.f16x2.e2m1x2 d, a`` unpacks a .b8 into two f16 in
+a .b32 destination.
 
 <a id="ld"></a>
 
@@ -1821,7 +1882,7 @@ dict(**kwargs) -> new dictionary initialized with the name=value pairs
 
 - Kind: `attribute`
 
-- Value: `<built-in method get of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method get of dict object at 0x735a3b802f80>`
 
 Return the value for key if key is in the dictionary, else default.
 
@@ -1829,7 +1890,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method setdefault of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method setdefault of dict object at 0x735a3b802f80>`
 
 Insert key with a value of default if key is not in the dictionary.
 
@@ -1839,7 +1900,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method pop of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method pop of dict object at 0x735a3b802f80>`
 
 D.pop(k[,d]) -> v, remove specified key and return the corresponding value.
 
@@ -1850,7 +1911,7 @@ raise a KeyError.
 
 - Kind: `attribute`
 
-- Value: `<built-in method popitem of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method popitem of dict object at 0x735a3b802f80>`
 
 Remove and return a (key, value) pair as a 2-tuple.
 
@@ -1861,7 +1922,7 @@ Raises KeyError if the dict is empty.
 
 - Kind: `attribute`
 
-- Value: `<built-in method keys of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method keys of dict object at 0x735a3b802f80>`
 
 D.keys() -> a set-like object providing a view on D's keys
 
@@ -1869,7 +1930,7 @@ D.keys() -> a set-like object providing a view on D's keys
 
 - Kind: `attribute`
 
-- Value: `<built-in method items of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method items of dict object at 0x735a3b802f80>`
 
 D.items() -> a set-like object providing a view on D's items
 
@@ -1877,7 +1938,7 @@ D.items() -> a set-like object providing a view on D's items
 
 - Kind: `attribute`
 
-- Value: `<built-in method values of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method values of dict object at 0x735a3b802f80>`
 
 D.values() -> an object providing a view on D's values
 
@@ -1885,7 +1946,7 @@ D.values() -> an object providing a view on D's values
 
 - Kind: `attribute`
 
-- Value: `<built-in method update of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method update of dict object at 0x735a3b802f80>`
 
 D.update([E, ]**F) -> None.  Update D from mapping/iterable E and F.
 If E is present and has a .keys() method, then does:  for k in E.keys(): D[k] = E[k]
@@ -1896,7 +1957,7 @@ In either case, this is followed by: for k in F:  D[k] = F[k]
 
 - Kind: `attribute`
 
-- Value: `<built-in method fromkeys of type object at 0x7ef95813ef60>`
+- Value: `<built-in method fromkeys of type object at 0x735a3cd3ef60>`
 
 Create a new dictionary with keys from iterable and values set to value.
 
@@ -1904,7 +1965,7 @@ Create a new dictionary with keys from iterable and values set to value.
 
 - Kind: `attribute`
 
-- Value: `<built-in method clear of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method clear of dict object at 0x735a3b802f80>`
 
 D.clear() -> None.  Remove all items from D.
 
@@ -1912,6 +1973,6 @@ D.clear() -> None.  Remove all items from D.
 
 - Kind: `attribute`
 
-- Value: `<built-in method copy of dict object at 0x7ef956cd3e40>`
+- Value: `<built-in method copy of dict object at 0x735a3b802f80>`
 
 D.copy() -> a shallow copy of D

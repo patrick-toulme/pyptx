@@ -46,6 +46,14 @@ an explicit bridge between Python code and PTX type spelling.
 - [`f64`](#f64)
 - [`e4m3`](#e4m3)
 - [`e5m2`](#e5m2)
+- [`e2m1`](#e2m1)
+- [`e2m3`](#e2m3)
+- [`e3m2`](#e3m2)
+- [`ue4m3`](#ue4m3)
+- [`ue8m0`](#ue8m0)
+- [`e2m1x2`](#e2m1x2)
+- [`e4m3x2`](#e4m3x2)
+- [`e5m2x2`](#e5m2x2)
 - [`pred`](#pred)
 - [`from_name`](#from-name)
 
@@ -1351,6 +1359,470 @@ Base 0 means to interpret the base from the string as an integer literal.
 - Kind: `attribute`
 
 - Value: `'e5m2'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e2m1"></a>
+
+## `e2m1`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `4`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e2m1'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e2m3"></a>
+
+## `e2m3`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `6`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e2m3'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e3m2"></a>
+
+## `e3m2`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `6`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e3m2'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="ue4m3"></a>
+
+## `ue4m3`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `8`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'ue4m3'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="ue8m0"></a>
+
+## `ue8m0`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `8`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'ue8m0'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e2m1x2"></a>
+
+## `e2m1x2`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `8`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e2m1x2'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e4m3x2"></a>
+
+## `e4m3x2`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `16`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e4m3x2'`
+
+str(object='') -> str
+str(bytes_or_buffer[, encoding[, errors]]) -> str
+
+Create a new string object from the given object. If encoding or
+errors is specified, then the object must expose a data buffer
+that will be decoded using the given encoding and error handler.
+Otherwise, returns the result of object.__str__() (if defined)
+or repr(object).
+encoding defaults to sys.getdefaultencoding().
+errors defaults to 'strict'.
+
+<a id="e5m2x2"></a>
+
+## `e5m2x2`
+
+- Kind: `namespace`
+
+- Type: `PtxType`
+
+A PTX scalar type.
+
+Singleton instances (bf16, f32, etc.) are the public API.
+
+### Members
+
+#### `ptx`
+
+- Kind: `property`
+
+PTX text form with leading dot: '.f32'.
+
+#### `bits`
+
+- Kind: `attribute`
+
+- Value: `16`
+
+int([x]) -> integer
+int(x, base=10) -> integer
+
+Convert a number or string to an integer, or return 0 if no arguments
+are given.  If x is a number, return x.__int__().  For floating-point
+numbers, this truncates towards zero.
+
+If x is not a number or if base is given, then x must be a string,
+bytes, or bytearray instance representing an integer literal in the
+given base.  The literal can be preceded by '+' or '-' and be surrounded
+by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
+Base 0 means to interpret the base from the string as an integer literal.
+>>> int('0b100', base=0)
+4
+
+#### `name`
+
+- Kind: `attribute`
+
+- Value: `'e5m2x2'`
 
 str(object='') -> str
 str(bytes_or_buffer[, encoding[, errors]]) -> str
