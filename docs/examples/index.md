@@ -11,6 +11,35 @@ Kernels split by target architecture:
 Each example is complete and runnable with correctness tests against
 JAX and PyTorch references.
 
+## Device functions
+
+<div class="grid cards" markdown>
+
+-   :material-puzzle: **[Device function: add_one](device_functions/add_one.md)**
+
+    ---
+
+    Define a PTX `.func` once and call it from pyptx kernels
+    (`call.uni` in the same module, driver-JIT'd, no toolchain) or
+    from CUDA C++ (PTX export + `extern "C"` header + NVCC device
+    linking). Runs anywhere — prints both PTX forms and writes a
+    ready-to-build external-call directory.
+
+    `~70 lines · both integration modes · no GPU required`
+
+-   :material-puzzle: **[Device function: specialize](device_functions/scale_add.md)**
+
+    ---
+
+    Pin template parameters into a device-function body with
+    `.specialize(**kw)`: one body, many PTX symbols
+    (`scale_add_SCALE2` / `scale_add_SCALE4`), two `.extern`
+    references from one kernel, per-variant exports.
+
+    `~150 lines · variants across the linker and NVCC paths · no GPU required`
+
+</div>
+
 ## Blackwell production kernels
 
 <div class="grid cards" markdown>

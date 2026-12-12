@@ -136,6 +136,22 @@ def _emit_function(f: Function) -> str:
     else:
         header += f".func {f.name}"
 
+    # Declaration (no body): NVCC rdc layout — header line, then the
+    # parameter list on its own lines (bare "()" when there are none),
+    # then a lone ';'.
+    if f.linking is LinkingDirective.EXTERN and not f.body:
+        parts.append(header)
+        if f.params:
+            parts.append("(")
+            for i, p in enumerate(f.params):
+                suffix = "," if i < len(f.params) - 1 else ""
+                parts.append(f"\t{_emit_param(p)}{suffix}")
+            parts.append(")")
+        else:
+            parts.append("()")
+        parts.append(";")
+        return "\n".join(parts)
+
     # Parameters
     if f.params:
         header += "(\n"
@@ -172,9 +188,10 @@ def _emit_param(p: Param) -> str:
 
     parts.append(p.type.ptx)
 
-    if p.ptr_state_space is not None:
+    if p.ptr_state_space is not None or p.ptr_alignment is not None:
         parts.append(".ptr")
-        parts.append(p.ptr_state_space.ptx)
+        if p.ptr_state_space is not None:
+            parts.append(p.ptr_state_space.ptx)
         if p.ptr_alignment is not None:
             parts.append(f".align {p.ptr_alignment}")
 

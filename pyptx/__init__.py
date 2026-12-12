@@ -6,6 +6,8 @@ the underlying PTX model explicit.
 The package is organized around a small number of public namespaces:
 
 - ``kernel``: the decorator used to trace a Python function into PTX
+- ``device_function``: reusable PTX device functions (``.func``) callable
+  from kernels and, via export, from CUDA C++
 - ``ptx``: instruction wrappers, control flow helpers, and PTX-specific
   structured sugar
 - ``reg``: register allocation and register-level arithmetic helpers
@@ -35,6 +37,7 @@ serve as the high-level entry point into each namespace.
 __version__ = "0.1.1"
 
 from pyptx.kernel import kernel
+from pyptx.device_function import DeviceFunction, device_function
 from pyptx._intrinsic import intrinsic
 from pyptx._arch import detect_arch
 from pyptx.specs import Tile, Layout
@@ -52,6 +55,6 @@ def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
 
 
 __all__ = [
-    "kernel", "reg", "smem", "ptx", "intrinsic",
+    "kernel", "device_function", "DeviceFunction", "reg", "smem", "ptx", "intrinsic",
     "Tile", "Layout", "differentiable_kernel", "detect_arch",
 ]

@@ -262,6 +262,14 @@ declaration and flips a bit that the launch shim reads to call
 `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES, N)` before
 launching.
 
+Kernels can also call `@device_function` device functions. Each
+call emits a `callseq` block (`st.param` marshalling +
+`call.uni`) into the entry body, and every device function used
+during the trace — including callees of callees — is appended to
+the module as an additional `Function` node with `is_entry=False`,
+so a single `.ptx` carries the kernel and everything it calls.
+See [Device Functions](guides/device-functions.md).
+
 ---
 
 ## The IR

@@ -429,6 +429,11 @@ class _Parser:
         body: tuple[Statement, ...] = ()
         if self._peek_kind() == TokenKind.LBRACE:
             body = self._parse_function_body()
+        elif self._peek_kind() == TokenKind.SEMICOLON:
+            # Declaration form: '.extern .func name(...);' — the prototype
+            # is the whole directive, there is no braces body (NVCC rdc
+            # spelling: the ';' may sit on its own line).
+            self._advance()
 
         return Function(
             is_entry=is_entry,
@@ -484,10 +489,15 @@ class _Parser:
         if self._peek_kind() == TokenKind.DIRECTIVE and self._peek().text == ".ptr":
             self._advance()
             self._skip_newlines_and_comments()
-            # State space
-            ss_tok = self._expect(TokenKind.DIRECTIVE)
-            ptr_state_space = StateSpace.from_ptx(ss_tok.text)
-            self._skip_newlines_and_comments()
+            # Optional state space: NVCC emits '.ptr .align 1' for generic
+            # pointers (no space qualifier).
+            if (
+                self._peek_kind() == TokenKind.DIRECTIVE
+                and self._peek().text != ".align"
+            ):
+                ss_tok = self._expect(TokenKind.DIRECTIVE)
+                ptr_state_space = StateSpace.from_ptx(ss_tok.text)
+                self._skip_newlines_and_comments()
             # Optional .align
             if (
                 self._peek_kind() == TokenKind.DIRECTIVE
