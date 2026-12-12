@@ -581,6 +581,17 @@ def if_(pred_reg: Reg | NegPred) -> Generator[None, None, None]:
     ctx.emit(Label(name=else_lbl))
     ctx.emit(Label(name=end_lbl))
 
+    # Prune stale entries: a nested if_() that closed without an
+    # else_() leaves its (else_lbl, end_lbl) pair on the stack above
+    # ours. If we left it there, a later else_() meant for *this* if
+    # would pop the stale entry instead and emit the else body at the
+    # wrong place (plus a duplicate $endif: label). With properly
+    # nested with-blocks, everything above our own entry is stale by
+    # the time we exit, so drop it. Our own entry stays: else_() will
+    # consume it if one follows.
+    while ctx._if_stack and ctx._if_stack[-1] != (else_lbl, end_lbl):
+        ctx._if_stack.pop()
+
 
 @contextmanager
 def else_() -> Generator[None, None, None]:
@@ -601,11 +612,16 @@ def else_() -> Generator[None, None, None]:
     # as its last statement so a bare if is well-formed. We're about to
     # emit the real else body, so pop that tentative label: the else
     # body should run between $else: and $endif:, not after a premature
-    # $endif:.
-    if ctx.statements and isinstance(ctx.statements[-1], Label) \
-            and ctx.statements[-1].name == end_lbl:
-        ctx.statements.pop()
-
+    # $endif:. If it is not the last statement, the else_() does not
+    # immediately follow its if_() block — refuse rather than silently
+    # emit a mis-placed else body.
+    if not (ctx.statements and isinstance(ctx.statements[-1], Label)
+            and ctx.statements[-1].name == end_lbl):
+        raise RuntimeError(
+            "else_() must immediately follow an if_() block: no "
+            "statements may be emitted between the two with-blocks"
+        )
+    ctx.statements.pop()
     yield
 
     ctx.emit(Label(name=end_lbl))
