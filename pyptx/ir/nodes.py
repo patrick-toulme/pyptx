@@ -216,6 +216,22 @@ class Label:
 
 
 @dataclass(frozen=True)
+class BranchTargets:
+    """ts: .branchtargets $L0, $L1, $L2; — the target list of a brx.idx.
+
+    Sits inside a function body, before its use by a ``brx.idx``
+    instruction: the list symbol (name) is the brx's second operand and
+    the labels are branch-target labels in the same function. An index
+    outside the list is undefined behaviour at the PTX level, so
+    higher-level wrappers (pyptx switch/dispatch) guard it.
+    """
+
+    name: str
+    labels: tuple[str, ...]
+    formatting: FormattingInfo | None = None
+
+
+@dataclass(frozen=True)
 class PragmaDirective:
     """.pragma "string";"""
 
@@ -312,7 +328,7 @@ class FunctionDirective:
 
 # Statement union: anything that can appear in a function body.
 Statement = Union[
-    Instruction, Label, RegDecl, VarDecl, PragmaDirective,
+    Instruction, Label, BranchTargets, RegDecl, VarDecl, PragmaDirective,
     Comment, BlankLine, RawLine, Block, IntrinsicScope,
 ]
 

@@ -380,6 +380,29 @@ _register(
         max_operands=0,
         description="Exit thread",
     ),
+    InstructionSpec(
+        opcode="trap",
+        modifier_groups=(),
+        operand_pattern="",
+        min_operands=0,
+        max_operands=0,
+        description="Invalid-operation halt",
+    ),
+    InstructionSpec(
+        opcode="brx",
+        modifier_groups=(
+            ModifierGroup("op", (".idx",), required=True),
+            ModifierGroup("uni", (".uni",)),
+        ),
+        operand_pattern="index, tlist",
+        min_operands=2,
+        max_operands=2,
+        description=(
+            "Indexed branch: jump to the index-th label of the .branchtargets "
+            "list tlist (PTX ISA 6.0, sm_30+)"
+        ),
+        since_version=(6, 0),
+    ),
 )
 
 # -- Synchronization --------------------------------------------------------

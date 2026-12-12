@@ -22,11 +22,12 @@ Usage (inside a @kernel function):
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Sequence
 
 from pyptx._trace import get_ctx
 from pyptx.ir.nodes import (
     AddressOperand,
+    BranchTargets,
     ImmediateOperand,
     Instruction,
     Label,
@@ -3217,6 +3218,267 @@ def bra(label: str, *, pred: Reg | NegPred | None = None) -> None:
     _emit("bra", (), (label,), pred=pred)
 
 
+# The index dtypes brx.idx accepts at trace time. The PTX ISA names
+# .u32 for the index; s32/b32 are the same width and are accepted
+# as-is, verified against ptxas and the driver JIT in the dispatch
+# tests (which skip with a narrowing instruction if the toolchain
+# disagrees).
+_BRX_INDEX_DTYPES = frozenset({"u32", "s32", "b32"})
+
+
+def brx_idx(
+    index: Reg,
+    targets: Sequence[str],
+    *,
+    uniform: bool = True,
+    name: str | None = None,
+) -> str:
+    """Emit a ``.branchtargets`` table and a ``brx.idx`` through it.
+
+    Low-level dispatch: control jumps to ``targets[index]``. The index
+    must be a 32-bit register — cvt a wider value first. The PTX ISA
+    names ``.u32`` for the index; ``u32`` is the portable choice, while
+    ``s32``/``b32`` are accepted at trace time and checked against
+    ptxas/the driver JIT by the dispatch tests. An index outside the
+    list is undefined behaviour at the PTX level, so guard it with a
+    bounds check when it can be out of range; :func:`switch` is the
+    guarded, structured form built on this.
+
+    ``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+    every active thread in the warp takes the same target — true
+    whenever the index is warp-uniform, e.g. read from CTA-uniform
+    state.
+
+    ``name`` pins the table symbol; by default a fresh name is
+    allocated. Returns the table symbol name.
+
+    Usage::
+
+        ptx.brx_idx(op, ["$_op0", "$_op1", "$_unknown"])
+    """
+    if not isinstance(index, Reg):
+        raise TypeError(
+            f"brx_idx index must be a Reg, got {type(index).__name__}"
+        )
+    if index.dtype.name not in _BRX_INDEX_DTYPES:
+        raise TypeError(
+            "brx_idx index must be a 32-bit register (u32/s32/b32), got "
+            f"{index.dtype.name!r} — cvt a wider value first (the PTX ISA "
+            "names .u32 for the index; u32 is the portable choice)"
+        )
+    targets = tuple(targets)
+    if not targets:
+        raise ValueError("brx_idx targets must be a non-empty list of labels")
+    for t in targets:
+        if not isinstance(t, str) or not t:
+            raise ValueError(
+                f"brx_idx targets must be label name strings, got {t!r}"
+            )
+    ctx = get_ctx()
+    table_name = name if name is not None else ctx.fresh_label("ts")
+    ctx.emit(BranchTargets(name=table_name, labels=targets))
+    modifiers = (".idx",) + ((".uni",) if uniform else ())
+    _emit("brx", modifiers, (index, table_name))
+    return table_name
+
+
+class _SwitchScope:
+    """The object ``with ptx.switch(...) as sw`` binds.
+
+    Exposes ``sw.case(i)`` and ``sw.default()`` context managers; the
+    scope itself is opened and closed by :func:`switch` (a
+    ``@contextmanager``, like :func:`if_` and :func:`loop`).
+    """
+
+    __slots__ = (
+        "_ctx",
+        "_n",
+        "_case_labels",
+        "_default_label",
+        "_end_label",
+        "_written",
+        "_has_default",
+        "closed",
+    )
+
+    def __init__(
+        self,
+        ctx: Any,
+        n: int,
+        case_labels: list[str],
+        default_label: str,
+        end_label: str,
+    ) -> None:
+        self._ctx = ctx
+        self._n = n
+        self._case_labels = case_labels
+        self._default_label = default_label
+        self._end_label = end_label
+        self._written: set[int] = set()
+        self._has_default = False
+        self.closed = False
+
+    def _check_open(self) -> None:
+        if self.closed:
+            raise RuntimeError(
+                "switch block has already exited; case()/default() must be "
+                "used inside the `with ptx.switch(...)` block"
+            )
+
+    @contextmanager
+    def case(self, i: int) -> Generator[None, None, None]:
+        """One case block: emits the case's label, the body, bra.uni $end.
+
+        Cases may be written in any order; each index at most once.
+        """
+        self._check_open()
+        if not isinstance(i, int) or isinstance(i, bool):
+            raise TypeError(f"case index must be an int, got {type(i).__name__}")
+        if not 0 <= i < self._n:
+            raise ValueError(
+                f"case index {i} outside [0, {self._n})"
+            )
+        if i in self._written:
+            raise ValueError(f"case {i} already written")
+        self._written.add(i)
+        self._ctx.emit(Label(name=self._case_labels[i]))
+        yield
+        _emit("bra", (".uni",), (self._end_label,))
+
+    @contextmanager
+    def default(self) -> Generator[None, None, None]:
+        """The default block, taken for any index outside the cases.
+
+        Optional. Without it, an unknown index does nothing (falls to
+        the end of the switch).
+        """
+        self._check_open()
+        if self._has_default:
+            raise RuntimeError("switch already has a default block")
+        self._has_default = True
+        self._ctx.emit(Label(name=self._default_label))
+        yield
+        _emit("bra", (".uni",), (self._end_label,))
+
+    def _close(self) -> None:
+        """Emit the exit code: unwritten-case labels, default, end."""
+        self.closed = True
+        # Unwritten cases fall to the default: stack their labels (the
+        # table references every case label, written or not).
+        unwritten = [i for i in range(self._n) if i not in self._written]
+        for i in unwritten:
+            self._ctx.emit(Label(name=self._case_labels[i]))
+        if not self._has_default:
+            self._ctx.emit(Label(name=self._default_label))
+            _emit("bra", (".uni",), (self._end_label,))
+        elif unwritten:
+            _emit("bra", (".uni",), (self._default_label,))
+        self._ctx.emit(Label(name=self._end_label))
+
+
+@contextmanager
+def switch(
+    index: Reg,
+    n: int,
+    *,
+    uniform: bool = True,
+    mode: str = "table",
+) -> Generator[_SwitchScope, None, None]:
+    """Structured dispatch on a run-time index through ``brx.idx``.
+
+    Usage (same shape as :func:`if_` and :func:`loop`)::
+
+        with ptx.switch(op, n=3) as sw:
+            with sw.case(0):
+                ...
+            with sw.case(1):
+                ...
+            with sw.default():
+                ptx.trap()
+
+    Emits a bounds check (``setp.ge.u32`` to the default), a
+    ``.branchtargets`` table and one ``brx.idx`` (``mode="table"``,
+    default), or a ``setp.eq.u32`` compare chain with identical
+    semantics (``mode="chain"`` — the fallback if a pass or toolchain
+    mishandles ``brx``). ``uniform`` has no effect in chain mode (no
+    ``brx`` is emitted).
+
+    ``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+    every active thread in the warp takes the same target — valid
+    whenever the index is warp-uniform, e.g. read from CTA-uniform
+    state; pass ``uniform=False`` for a per-thread index.
+
+    Every case index in ``[0, n)`` may be written at most once, in any
+    order; a case that is never written falls to the default. Without
+    ``sw.default()``, an index outside the written cases (or out of
+    range) does nothing: it jumps to the end of the switch. A common
+    pattern is a default that traps, so an out-of-range index fails
+    loudly.
+
+    Trace-time errors: ``n < 1``, a non-32-bit index register, a case
+    index outside ``[0, n)``, a repeated case, a second default, or
+    ``case``/``default`` used outside their switch block.
+    """
+    if not isinstance(index, Reg):
+        raise TypeError(
+            f"switch index must be a Reg, got {type(index).__name__}"
+        )
+    if index.dtype.name not in _BRX_INDEX_DTYPES:
+        raise TypeError(
+            "switch index must be a 32-bit register (u32/s32/b32), got "
+            f"{index.dtype.name!r} — cvt a wider value first (the PTX ISA "
+            "names .u32 for the brx index)"
+        )
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"switch n must be an int, got {type(n).__name__}")
+    if n < 1:
+        raise ValueError(f"switch needs at least one case, got n={n}")
+    if mode not in ("table", "chain"):
+        raise ValueError(
+            f"switch mode must be 'table' or 'chain', got {mode!r}"
+        )
+
+    ctx = get_ctx()
+    case_labels = [ctx.fresh_label("case") for _ in range(n)]
+    default_label = ctx.fresh_label("default")
+    end_label = ctx.fresh_label("end")
+
+    from pyptx.reg import scalar as _reg_scalar
+    from pyptx.types import pred as pred_type
+    from pyptx.types import u32 as _u32
+    p = _reg_scalar(pred_type)
+
+    if mode == "table":
+        # Bounds check: index >= n -> default. Without it an
+        # out-of-range index would be undefined behaviour (PTX ISA
+        # brx: "an index outside the list results in undefined
+        # behavior").
+        setp("ge", _u32, p, index, n)
+        bra(default_label, pred=p)
+        brx_idx(index, case_labels, uniform=uniform)
+    else:
+        # Compare chain: one setp + predicated bra per case, then an
+        # unconditional branch to the default for no match. Same
+        # semantics as the table.
+        for i, lbl in enumerate(case_labels):
+            setp("eq", _u32, p, index, i)
+            bra(lbl, pred=p)
+        bra(default_label)
+
+    sw = _SwitchScope(ctx, n, case_labels, default_label, end_label)
+    yield sw
+
+    # Reached only when the with-block completed cleanly: an exception
+    # raised in the body is thrown back into the generator at the yield
+    # and propagates without emitting the exit code.
+    sw._close()
+
+
+def trap() -> None:
+    """Emit trap; — invalid-operation halt, for loud failure paths."""
+    _emit("trap", (), ())
+
+
 def label(name: str) -> None:
     """Emit a label: label_name:"""
     ctx = get_ctx()
@@ -5082,6 +5344,63 @@ def _codegen_bra(inst: Instruction, cg: Any) -> str | None:
     return f"ptx.bra({target}{_pred_suffix(inst, cg)})"
 
 
+# ----- brx.idx (dispatch) -----
+
+def _codegen_brx(inst: Instruction, cg: Any) -> str | None:
+    """brx.idx[.uni] index, tlist; → ptx.brx_idx(index, [...], ...).
+
+    The target list lives in a separate .branchtargets statement; the
+    codegen walker stashes each one it has seen in ``cg._branch_tables``
+    (keyed by table name). Without the stashed labels the table cannot
+    be reconstructed, so the generic ptx.inst.* path handles it instead.
+
+    The typed form is taken exactly when this brx consumes the pending
+    (not yet emitted) table. A table is declared exactly once: once it
+    is in the traced output — consumed by an earlier brx_idx, or
+    flushed verbatim — a further brx through the same name takes the
+    generic path, which re-traces against the existing declaration.
+    """
+    if inst.opcode != "brx" or ".idx" not in inst.modifiers:
+        return None
+    if len(inst.operands) != 2:
+        return None
+    if type(inst.operands[0]).__name__ != "RegisterOperand":
+        # An immediate index (legal PTX) is not expressible as
+        # ptx.brx_idx, which requires a Reg — the generic
+        # ptx.inst.brx... path handles it instead.
+        return None
+    table_op = inst.operands[1]
+    if type(table_op).__name__ != "LabelOperand":
+        return None
+    if table_op.name in getattr(cg, "_table_emitted", set()):
+        return None
+    labels = getattr(cg, "_branch_tables", {}).get(table_op.name)
+    if labels is None:
+        return None
+    idx_ref = cg.operand(inst.operands[0])
+    lst = ", ".join(f'"{lbl}"' for lbl in labels)
+    emitted = getattr(cg, "_table_emitted", None)
+    if emitted is not None:
+        emitted.add(table_op.name)
+    return (
+        f"ptx.brx_idx({idx_ref}, [{lst}], "
+        f"uniform={'.uni' in inst.modifiers}, name={table_op.name!r})"
+    )
+
+
+def _codegen_trap(inst: Instruction, cg: Any) -> str | None:
+    # A predicated trap has no typed form — ptx.trap() takes no pred —
+    # so it falls back to the generic ptx.inst.trap(..., pred=...) path.
+    if (
+        inst.opcode != "trap"
+        or inst.predicate is not None
+        or inst.modifiers
+        or inst.operands
+    ):
+        return None
+    return "ptx.trap()"
+
+
 # ===================================================================
 # Codegen registry
 # ===================================================================
@@ -5146,6 +5465,8 @@ TYPED_WRAPPER_CODEGEN: dict[str, "list[_Callable]"] = {
     "not": [_codegen_not],
     "ret": [_codegen_ret],
     "bra": [_codegen_bra],
+    "brx": [_codegen_brx],
+    "trap": [_codegen_trap],
 }
 
 

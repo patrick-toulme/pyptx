@@ -14,6 +14,7 @@ from __future__ import annotations
 from pyptx.ir.nodes import (
     AddressOperand,
     AddressSize,
+    BranchTargets,
     Directive,
     FormattingInfo,
     Function,
@@ -659,6 +660,25 @@ class _Parser:
             self._skip_newlines_and_comments()
             if self._peek_kind() == TokenKind.COLON:
                 self._advance()  # consume :
+                # ts: .branchtargets $L0, $L1, ...; — a brx target list.
+                # Peek over comments/newlines without committing, so a
+                # plain label's trailing layout is untouched.
+                saved_after_colon = self._pos
+                comments_before_peek = len(self._collected_comments)
+                self._skip_newlines_and_comments()
+                if (
+                    self._peek_kind() == TokenKind.DIRECTIVE
+                    and self._peek().text == ".branchtargets"
+                ):
+                    return self._parse_branch_targets(
+                        ident_tok, indent, ident_tok.line, comments_before_peek,
+                    )
+                # Not a branchtargets table: undo the peek entirely —
+                # restore the position _and_ drop the comments it
+                # collected (they belong to the next statement, not to
+                # this label).
+                self._pos = saved_after_colon
+                del self._collected_comments[comments_before_peek:]
                 preceding = self._take_comments()
                 return Label(
                     name=ident_tok.text,
@@ -671,6 +691,47 @@ class _Parser:
             self._pos = saved_pos
 
         return self._parse_instruction_with_indent(indent)
+
+    def _parse_branch_targets(
+        self, name_tok: Token, indent: str, start_line: int, n_pending: int,
+    ) -> BranchTargets:
+        """Parse ``ts: .branchtargets $L0, $L1, ...;`` (colon consumed).
+
+        ``n_pending`` is how many comments were collected before the
+        statement began. Everything gathered after the colon sits inside
+        raw_line's span, so it must not also land in preceding_comments —
+        structural emission would print it twice.
+        """
+        self._advance()  # .branchtargets
+        self._skip_newlines_and_comments()
+        # At least one target label is required; a missing one raises and
+        # the statement falls back to a RawLine (fault-tolerant parsing).
+        labels = [self._expect(TokenKind.IDENTIFIER).text]
+        self._skip_newlines_and_comments()
+        while self._match(TokenKind.COMMA):
+            self._skip_newlines_and_comments()
+            labels.append(self._expect(TokenKind.IDENTIFIER).text)
+            self._skip_newlines_and_comments()
+        semi_tok = self._expect(TokenKind.SEMICOLON)
+        end_line = semi_tok.line
+
+        raw_line = self._extract_source_lines(start_line, end_line) if self._source_lines else None
+        if raw_line is not None:
+            preceding = tuple(self._collected_comments[:n_pending])
+        else:
+            # no raw span to carry them: keep everything collected
+            preceding = tuple(self._collected_comments)
+        self._collected_comments.clear()
+
+        return BranchTargets(
+            name=name_tok.text,
+            labels=tuple(labels),
+            formatting=FormattingInfo(
+                indent=indent,
+                preceding_comments=preceding,
+                raw_line=raw_line,
+            ),
+        )
 
     # -- Register declarations ----------------------------------------------
 
