@@ -595,7 +595,7 @@ def if_(pred_reg: Reg | NegPred) -> Generator[None, None, None]:
 
 @contextmanager
 def else_() -> Generator[None, None, None]:
-    """Else block — must follow an if_() block.
+    """Else block — must immediately follow an if_() block.
 
     Usage:
         with ptx.if_(pred):
@@ -606,7 +606,11 @@ def else_() -> Generator[None, None, None]:
     ctx = get_ctx()
     if not ctx._if_stack:
         raise RuntimeError("else_() must follow an if_() block")
-    _, end_lbl = ctx._if_stack.pop()
+
+    # Validate before mutating anything: a failed else_() must leave
+    # the trace state untouched, so catching the error mid-trace cannot
+    # corrupt the bookkeeping of enclosing if_() blocks.
+    end_lbl = ctx._if_stack[-1][1]
 
     # The matching if_() has already emitted a tentative $endif: label
     # as its last statement so a bare if is well-formed. We're about to
@@ -621,6 +625,7 @@ def else_() -> Generator[None, None, None]:
             "else_() must immediately follow an if_() block: no "
             "statements may be emitted between the two with-blocks"
         )
+    ctx._if_stack.pop()
     ctx.statements.pop()
     yield
 

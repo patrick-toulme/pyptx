@@ -365,6 +365,42 @@ class TestControlFlow:
                 with ptx.else_():
                     pass
 
+    def test_failed_else_leaves_trace_state_untouched(self):
+        """A failed else_() must not pop its if_()'s stack entry:
+        catching the error and continuing must not corrupt the state
+        the enclosing if_() blocks rely on (their exit-time pruning
+        would otherwise drain the live enclosing entry)."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            p0 = reg.scalar(pred)
+            p1 = reg.scalar(pred)
+            r = reg.array(b32, 4)
+            with ptx.if_(p0):
+                with ptx.if_(p1):
+                    # malformed: else_() inside the if_() body
+                    with pytest.raises(RuntimeError,
+                                       match="immediately follow"):
+                        with ptx.else_():
+                            pass
+                    assert len(ctx._if_stack) == 2  # nothing was popped
+            with ptx.else_():  # must bind to the outer if_(p0)
+                ptx.mov(b32, r[0], 2)
+            ptx.ret()
+
+        stmts = ctx.statements
+        labels = [s.name for s in stmts if isinstance(s, Label)]
+        assert len(labels) == len(set(labels))
+
+        def label_idx(name: str) -> int:
+            return next(i for i, s in enumerate(stmts)
+                        if isinstance(s, Label) and s.name == name)
+
+        movs = [i for i, s in enumerate(stmts)
+                if getattr(s, "opcode", None) == "mov"]
+        assert len(movs) == 1
+        assert label_idx("$_else_0") < movs[0] < label_idx("$_endif_1")
+
     def test_range(self):
         with trace_scope() as ctx:
             for k in ptx.range_(0, 256, 64):
