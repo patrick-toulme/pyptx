@@ -217,6 +217,42 @@ class TestParse:
         fn = next(d for d in module.directives if isinstance(d, Function))
         assert not any(isinstance(s, BranchTargets) for s in fn.body)
 
+    def test_comment_after_plain_label_not_stolen(self):
+        # a comment following a plain label belongs to the statement
+        # after it: the .branchtargets peek must restore the comment
+        # buffer along with the position, or the label's
+        # preceding_comments swallow it (and it doubles downstream).
+        src = DISPATCH_PTX.replace(
+            "ts: .branchtargets $L_case0, $L_case1, $L_default;",
+            "sel:\n\t\t// which op\n\t\tts: .branchtargets"
+            " $L_case0, $L_case1, $L_default;",
+        )
+        module = parse(src)
+        fn = next(d for d in module.directives if isinstance(d, Function))
+        sel = next(s for s in fn.body if isinstance(s, Label) and s.name == "sel")
+        assert sel.formatting is not None
+        assert sel.formatting.preceding_comments == ()
+        # the comment survives exactly once, as its own statement node
+        from pyptx.ir.nodes import Comment
+
+        comments = [s for s in fn.body if isinstance(s, Comment)]
+        assert [c.text.strip() for c in comments] == ["// which op"]
+
+    def test_comment_inside_branchtargets_not_duplicated(self):
+        # a comment between the table name and the directive is inside
+        # the statement's raw_line span; it must not also land in
+        # preceding_comments, or structural emission prints it twice.
+        from dataclasses import replace
+
+        src = DISPATCH_PTX.replace(
+            "ts: .branchtargets $L_case0, $L_case1, $L_default;",
+            "ts:\n\t\t// the dispatch table\n\t\t.branchtargets"
+            " $L_case0, $L_case1, $L_default;",
+        )
+        module = parse(src)
+        module = replace(module, raw_source=None, raw_header=None)
+        assert emit(module).count("// the dispatch table") == 1
+
 
 class TestRoundTrip:
     @pytest.mark.parametrize(
