@@ -970,6 +970,23 @@ class TestCodegen:
         exec(py, ns)
         assert "\ttrap;\n" in ns["dispatch_kernel"].ptx()
 
+    def test_predicated_trap_keeps_guard(self):
+        from pyptx.codegen import ptx_to_python
+
+        src = self.DISPATCH_SRC.replace(
+            "\t.reg .u32 %r<2>;\n",
+            "\t.reg .u32 %r<2>;\n\t.reg .pred %p<2>;\n",
+        ).replace("\tbrx.idx %r1, ts;\n", "\t@%p0 trap;\n").replace(
+            "ts: .branchtargets", "\tts: .branchtargets"
+        )
+        py = ptx_to_python(src)
+        # no typed form for a predicated trap: the guard must survive
+        assert "ptx.inst.trap(pred=p[0])" in py
+        assert "ptx.trap()" not in py
+        ns: dict = {}
+        exec(py, ns)
+        assert ns["dispatch_kernel"].ptx() == src
+
     def test_registry_keys_present(self):
         import pyptx.ptx as ptx_mod
 

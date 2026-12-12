@@ -1371,7 +1371,12 @@ def _emit_instruction(inst: Instruction, cg: _CodeGen) -> None:
         ):
             _flush_pending_table(cg)
 
-    if inst.opcode == "trap" and not inst.modifiers and not inst.operands:
+    if (
+        inst.opcode == "trap"
+        and inst.predicate is None  # predicated trap: generic path keeps @p
+        and not inst.modifiers
+        and not inst.operands
+    ):
         cg.line("ptx.trap()")
         return
 

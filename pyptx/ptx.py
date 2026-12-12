@@ -5389,7 +5389,14 @@ def _codegen_brx(inst: Instruction, cg: Any) -> str | None:
 
 
 def _codegen_trap(inst: Instruction, cg: Any) -> str | None:
-    if inst.opcode != "trap" or inst.modifiers or inst.operands:
+    # A predicated trap has no typed form — ptx.trap() takes no pred —
+    # so it falls back to the generic ptx.inst.trap(..., pred=...) path.
+    if (
+        inst.opcode != "trap"
+        or inst.predicate is not None
+        or inst.modifiers
+        or inst.operands
+    ):
         return None
     return "ptx.trap()"
 
