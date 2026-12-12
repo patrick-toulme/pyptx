@@ -12,8 +12,8 @@ storing inline.
 
 Everything launches through the raw CUDA driver via ctypes —
 cuModuleLoadData of the traced PTX (driver JIT, no ptxas in the loop) —
-the same dependency-free path the device-function tests use. The whole
-module skips without a visible CUDA device.
+via the shared harness in ``tests/_driver.py``. The whole module skips
+without a visible CUDA device.
 """
 
 import ctypes
@@ -33,129 +33,12 @@ from pyptx.ir.nodes import (
 )
 from pyptx.ir.types import ScalarType, StateSpace
 from pyptx.types import s32, u32, u64
+from tests._driver import Device, gpu_available
 
 N_CASES = 3
 N_WARPS = 4
 N_THREADS = N_WARPS * 32
 DEFAULT_SENTINEL = 0xDEAD  # what an out-of-range warp's default writes
-
-
-def _gpu_available() -> bool:
-    """True when a CUDA driver context can be created (no third-party deps)."""
-    try:
-        libcuda = ctypes.CDLL("libcuda.so.1")
-    except OSError:
-        return False
-    try:
-        if libcuda.cuInit(0) != 0:
-            return False
-        dev = ctypes.c_int()
-        if libcuda.cuDeviceGet(ctypes.byref(dev), 0) != 0:
-            return False
-        return True
-    except Exception:
-        return False
-
-
-def _check(err, what: str) -> None:
-    assert err == 0, f"{what}: CUDA error {err}"
-
-
-class _Device:
-    """Minimal raw-driver harness: load PTX, launch, copy back."""
-
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        _check(self.lib.cuInit(0), "cuInit")
-        self.dev = ctypes.c_int()
-        _check(self.lib.cuDeviceGet(ctypes.byref(self.dev), 0), "cuDeviceGet")
-        self.ctx = ctypes.c_void_p()
-        _check(
-            self.lib.cuDevicePrimaryCtxRetain(ctypes.byref(self.ctx), self.dev),
-            "cuDevicePrimaryCtxRetain",
-        )
-        _check(self.lib.cuCtxSetCurrent(self.ctx), "cuCtxSetCurrent")
-
-    def cc(self) -> tuple[int, int]:
-        major, minor = ctypes.c_int(), ctypes.c_int()
-        _check(
-            self.lib.cuDeviceGetAttribute(
-                ctypes.byref(major),
-                75,  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
-                self.dev,
-            ),
-            "cuDeviceGetAttribute(MAJOR)",
-        )
-        _check(
-            self.lib.cuDeviceGetAttribute(
-                ctypes.byref(minor),
-                76,  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
-                self.dev,
-            ),
-            "cuDeviceGetAttribute(MINOR)",
-        )
-        return major.value, minor.value
-
-    def load(self, ptx_text: str) -> ctypes.c_void_p:
-        mod = ctypes.c_void_p()
-        _check(
-            self.lib.cuModuleLoadData(ctypes.byref(mod), ptx_text.encode()),
-            f"cuModuleLoadData (ptx len {len(ptx_text)})",
-        )
-        return mod
-
-    def function(self, mod: ctypes.c_void_p, name: str) -> ctypes.c_void_p:
-        fn = ctypes.c_void_p()
-        _check(
-            self.lib.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode()),
-            f"cuModuleGetFunction({name})",
-        )
-        return fn
-
-    def alloc(self, nbytes: int) -> int:
-        ptr = ctypes.c_void_p()
-        _check(self.lib.cuMemAlloc_v2(ctypes.byref(ptr), nbytes), "cuMemAlloc")
-        return ptr.value
-
-    def copy_h2d(self, dev_ptr: int, buf: ctypes.Array) -> None:
-        _check(
-            self.lib.cuMemcpyHtoD_v2(
-                ctypes.c_void_p(dev_ptr),
-                ctypes.cast(buf, ctypes.c_void_p),
-                ctypes.c_size_t(ctypes.sizeof(buf)),
-            ),
-            "cuMemcpyHtoD",
-        )
-
-    def copy_d2h(self, dev_ptr: int, nbytes: int) -> bytes:
-        buf = (ctypes.c_char * nbytes)()
-        _check(
-            self.lib.cuMemcpyDtoH_v2(
-                ctypes.byref(buf),
-                ctypes.c_void_p(dev_ptr),
-                ctypes.c_size_t(nbytes),
-            ),
-            "cuMemcpyDtoH",
-        )
-        return bytes(buf)
-
-    def launch(self, fn: ctypes.c_void_p, params: list[int]) -> None:
-        """Launch 1 CTA of N_THREADS with u64 pointer params."""
-        argvals = (ctypes.c_uint64 * len(params))(*params)
-        args = (ctypes.c_void_p * len(params))(
-            *(
-                ctypes.c_void_p(ctypes.addressof(argvals) + 8 * i)
-                for i in range(len(params))
-            )
-        )
-        _check(
-            self.lib.cuLaunchKernel(
-                fn, 1, 1, 1, N_THREADS, 1, 1, 0, None, args, None,
-            ),
-            "cuLaunchKernel",
-        )
-        _check(self.lib.cuCtxSynchronize(), "cuCtxSynchronize")
-
 
 # ---------------------------------------------------------------------------
 # Kernel builders
@@ -297,7 +180,7 @@ def _expected(idx_values: list[int]) -> list[int]:
     return out
 
 
-@pytest.mark.skipif(not _gpu_available(), reason="no CUDA device visible")
+@pytest.mark.skipif(not gpu_available(), reason="no CUDA device visible")
 class TestDispatchGPU:
     """Driver-JIT launch of the traced PTX on the visible device."""
 
@@ -305,7 +188,7 @@ class TestDispatchGPU:
     def _device_arch(self):
         # PTX targets the visible device's CC so the driver JIT accepts it
         # unchanged (e.g. sm_120a).
-        cc = _Device().cc()
+        cc = Device().cc()
         if cc[0] < 7:
             pytest.skip(f"compute capability {cc[0]}.{cc[1]} too old for brx")
         self.arch = f"sm_{cc[0]}{cc[1]}a" if cc[0] >= 9 else f"sm_{cc[0]}{cc[1]}"
@@ -314,7 +197,7 @@ class TestDispatchGPU:
         self, mode: str, idx_values: list[int], *,
         call_shape: bool = False, index_dtype: str = "u32",
     ):
-        dev = _Device()
+        dev = Device()
         ptx_text = _dispatch_ptx(
             mode, self.arch, call_shape=call_shape, index_dtype=index_dtype,
         )
@@ -324,7 +207,7 @@ class TestDispatchGPU:
         out_ptr = dev.alloc(N_THREADS * 4)
         idx_ptr = dev.alloc(ctypes.sizeof(idx_buf))
         dev.copy_h2d(idx_ptr, idx_buf)
-        dev.launch(fn, [out_ptr, idx_ptr])
+        dev.launch(fn, [out_ptr, idx_ptr], block=(N_THREADS, 1, 1))
         raw = dev.copy_d2h(out_ptr, N_THREADS * 4)
         return list(struct.unpack(f"<{N_THREADS}I", raw))
 

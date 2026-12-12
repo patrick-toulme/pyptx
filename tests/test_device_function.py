@@ -10,7 +10,6 @@ GPU tests (relocatable-compile gates, JIT linking and driver launch) skip
 automatically when the toolchain / device is unavailable.
 """
 
-import ctypes
 import functools
 import glob
 import os
@@ -49,6 +48,7 @@ from pyptx.types import (
     u64,
     u8,
 )
+from tests._driver import Device, device_cc
 
 # The GPU tests in this file trace at the oldest architecture the CUDA 13
 # toolchain still supports (Turing, sm_75). PTX is forward-compatible, so
@@ -1153,82 +1153,30 @@ class TestPtxas:
         assert result.returncode == 0, result.stderr
 
 
-def _device_cc() -> tuple[int, int] | None:
-    """(major, minor) of CUDA device 0, or None when none is visible."""
-    try:
-        libcuda = ctypes.CDLL("libcuda.so.1")
-    except OSError:
-        return None
-    try:
-        if libcuda.cuInit(0) != 0:
-            return None
-        dev = ctypes.c_int()
-        if libcuda.cuDeviceGet(ctypes.byref(dev), 0) != 0:
-            return None
-        major, minor = ctypes.c_int(), ctypes.c_int()
-        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76
-        if libcuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) != 0:
-            return None
-        if libcuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) != 0:
-            return None
-        return major.value, minor.value
-    except Exception:
-        return None
-
-
-def _gpu_available() -> bool:
-    return _device_cc() is not None
-
-
-_CC = _device_cc()
+_CC = device_cc()
 
 
 def _launch_linked(inputs: list, name: str, nbytes: int) -> bytes:
     """JIT-link the inputs (caller PTX + definition PTX/cubins), load the
     result, launch kernel ``name`` with one pointer arg; return the output
     buffer contents (256 lanes launched, single block)."""
-    libcuda = ctypes.CDLL("libcuda.so.1")
-    assert libcuda.cuInit(0) == 0
-    dev = ctypes.c_int()
-    assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
-    ctx = ctypes.c_void_p()
-    assert libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
-    assert libcuda.cuCtxSetCurrent(ctx) == 0
-
-    cubin = link(inputs)
-    mod = ctypes.c_void_p()
-    assert libcuda.cuModuleLoadData(ctypes.byref(mod), cubin) == 0, (
-        "driver rejected the linked image"
-    )
-    fn = ctypes.c_void_p()
-    assert libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode()) == 0
-
-    dmem = ctypes.c_void_p()
-    assert libcuda.cuMemAlloc_v2(ctypes.byref(dmem), nbytes) == 0
-    argptr = ctypes.c_void_p(dmem.value or 0)
-    args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(argptr), ctypes.c_void_p))
-    assert libcuda.cuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, None, args, None) == 0
-    assert libcuda.cuCtxSynchronize() == 0
-    buf = (ctypes.c_char * nbytes)()
-    assert libcuda.cuMemcpyDtoH_v2(ctypes.byref(buf), dmem, nbytes) == 0
-    return bytes(buf)
+    dev = Device()
+    mod = dev.load(link(inputs))
+    fn = dev.function(mod, name)
+    dmem = dev.alloc(nbytes)
+    dev.launch(fn, [dmem], block=(256, 1, 1))
+    return dev.copy_d2h(dmem, nbytes)
 
 
 def _device_arch() -> str:
-    """PTX arch of device 0 via raw ctypes (no torch/jax dependency).
+    """PTX arch of device 0 (no torch/jax dependency).
 
     Needed for compiling native cubins: unlike PTX inputs, a cubin is
     arch-locked, so the compile must match the linking context's device.
     """
-    libcuda = ctypes.CDLL("libcuda.so.1")
-    assert libcuda.cuInit(0) == 0
-    dev = ctypes.c_int()
-    assert libcuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
-    major, minor = ctypes.c_int(), ctypes.c_int()
-    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76
-    assert libcuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) == 0
-    assert libcuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) == 0
-    return f"sm_{major.value}{minor.value}"
+    cc = device_cc()
+    assert cc is not None, "no CUDA device visible"
+    return f"sm_{cc[0]}{cc[1]}"
 
 
 # nvcc preincludes <cuda_runtime.h> even for pure __device__ input, and the
