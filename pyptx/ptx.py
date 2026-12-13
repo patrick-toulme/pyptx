@@ -3220,9 +3220,7 @@ def bra(label: str, *, pred: Reg | NegPred | None = None) -> None:
 
 # The index dtypes brx.idx accepts at trace time. The PTX ISA names
 # .u32 for the index; s32/b32 are the same width and are accepted
-# as-is, verified against ptxas and the driver JIT in the dispatch
-# tests (which skip with a narrowing instruction if the toolchain
-# disagrees).
+# as-is by ptxas.
 _BRX_INDEX_DTYPES = frozenset({"u32", "s32", "b32"})
 
 
@@ -3238,8 +3236,7 @@ def brx_idx(
     Low-level dispatch: control jumps to ``targets[index]``. The index
     must be a 32-bit register — cvt a wider value first. The PTX ISA
     names ``.u32`` for the index; ``u32`` is the portable choice, while
-    ``s32``/``b32`` are accepted at trace time and checked against
-    ptxas/the driver JIT by the dispatch tests. An index outside the
+    ``s32``/``b32`` are accepted at trace time and by ptxas. An index outside the
     list is undefined behaviour at the PTX level, so guard it with a
     bounds check when it can be out of range; :func:`switch` is the
     guarded, structured form built on this.
