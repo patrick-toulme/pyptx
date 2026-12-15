@@ -142,6 +142,62 @@ No docstring yet.
 
 No docstring yet.
 
+#### `globaltimer() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer: u64 nanoseconds since an arbitrary origin,
+one clock for every SM.
+
+#### `globaltimer_lo() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer_lo: the lower 32 bits of %globaltimer.
+
+#### `globaltimer_hi() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer_hi: the upper 32 bits of %globaltimer.
+
+#### `clock64() -> 'Reg'`
+
+- Kind: `method`
+
+%clock64: u64 SM cycle counter.
+
+#### `smid() -> 'Reg'`
+
+- Kind: `method`
+
+%smid: the SM the CTA runs on; stable for the CTA's lifetime.
+
+#### `nsmid() -> 'Reg'`
+
+- Kind: `method`
+
+%nsmid: an upper bound on %smid, not the SM count.
+
+#### `gridid() -> 'Reg'`
+
+- Kind: `method`
+
+%gridid: u64 identifier that tells launches apart.
+
+#### `dynamic_smem_size() -> 'Reg'`
+
+- Kind: `method`
+
+%dynamic_smem_size: u32 dynamically-allocated shared memory
+bytes; lets the scheduler check its smem window.
+
+#### `total_smem_size() -> 'Reg'`
+
+- Kind: `method`
+
+%total_smem_size: u32 total shared memory bytes per CTA.
+
 <a id="sreg"></a>
 
 ## `sreg`
@@ -149,7 +205,7 @@ No docstring yet.
 - Kind: `function`
 
 ```python
-sreg(name: 'str') -> 'Reg'
+sreg(name: 'str', dtype: 'PtxType | None' = None) -> 'Reg'
 ```
 
 Reference any PTX special register by name.
@@ -158,6 +214,11 @@ Usage:
     ptx.sreg("%cluster_ctarank")
     ptx.sreg("%clusterid.x")
     ptx.sreg("%smid")
+
+The register's PTX type comes from the special-register table, so
+width checks see e.g. %globaltimer as u64 rather than u32. Pass
+``dtype`` to override the table; an unknown name without ``dtype``
+is u32.
 
 For common ones, prefer ptx.special.tid.x() etc.
 
