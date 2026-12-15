@@ -1,5 +1,10 @@
 """Tests for the high-level API: @kernel, reg, smem, ptx."""
 
+from __future__ import annotations
+
+import shutil
+import subprocess
+
 import pytest
 
 from pyptx import kernel, reg, smem, ptx
@@ -7,6 +12,7 @@ from pyptx.types import bf16, f32, b32, u32, u64, s32, pred
 from pyptx.reg import Reg, NegPred, RegArray
 from pyptx.smem import SharedAlloc, MbarrierArray
 from pyptx._trace import trace_scope
+from pyptx.emitter import emit
 
 
 # ---------------------------------------------------------------------------
@@ -373,3 +379,147 @@ class TestKernel:
         def my_fn():
             ptx.ret()
         assert "my_fn" in repr(my_fn)
+
+
+# ---------------------------------------------------------------------------
+# Special registers: typed accessors and sreg widths
+# ---------------------------------------------------------------------------
+
+class TestSpecialRegisters:
+    def test_accessor_names_and_types(self):
+        expected = {
+            "globaltimer": ("%globaltimer", u64),
+            "globaltimer_lo": ("%globaltimer_lo", u32),
+            "globaltimer_hi": ("%globaltimer_hi", u32),
+            "clock64": ("%clock64", u64),
+            "smid": ("%smid", u32),
+            "nsmid": ("%nsmid", u32),
+            "gridid": ("%gridid", u64),
+            "dynamic_smem_size": ("%dynamic_smem_size", u32),
+            "total_smem_size": ("%total_smem_size", u32),
+        }
+        for attr, (name, dtype) in expected.items():
+            r = getattr(ptx.special, attr)()
+            assert isinstance(r, Reg)
+            assert r.name == name, attr
+            assert r.dtype is dtype, attr
+
+    def test_sreg_table_types(self):
+        # The table covers the accessors' registers plus the lanemask,
+        # cluster, envreg and pm families.
+        assert ptx.sreg("%globaltimer").dtype is u64
+        assert ptx.sreg("%globaltimer_lo").dtype is u32
+        assert ptx.sreg("%clock64").dtype is u64
+        assert ptx.sreg("%gridid").dtype is u64
+        assert ptx.sreg("%smid").dtype is u32
+        assert ptx.sreg("%nsmid").dtype is u32
+        assert ptx.sreg("%dynamic_smem_size").dtype is u32
+        assert ptx.sreg("%total_smem_size").dtype is u32
+        assert ptx.sreg("%lanemask_eq").dtype is u32
+        assert ptx.sreg("%cluster_ctarank").dtype is u32
+        assert ptx.sreg("%cluster_ctaid.x").dtype is u32
+        assert ptx.sreg("%envreg0").dtype is b32
+        assert ptx.sreg("%envreg31").dtype is b32
+        assert ptx.sreg("%pm3").dtype is u32
+        assert ptx.sreg("%pm3_64").dtype is u64
+
+    def test_sreg_explicit_dtype_overrides_table(self):
+        assert ptx.sreg("%globaltimer", u32).dtype is u32
+        assert ptx.sreg("%smid", u64).dtype is u64
+
+    def test_sreg_unknown_name_keeps_u32(self):
+        assert ptx.sreg("%nwarpid").dtype is u32
+        assert ptx.sreg("%not_a_register").dtype is u32
+        # Out-of-range / malformed family members are unknown too.
+        assert ptx.sreg("%pm8").dtype is u32
+        assert ptx.sreg("%pm9_64").dtype is u32
+        assert ptx.sreg("%envreg").dtype is u32
+
+    def test_mov_u64_from_globaltimer_validates_in_strict_mode(self):
+        # Strict validation runs during the trace and raises on any
+        # error-severity issue; a u64 read of the u64-typed timer must
+        # emit clean mov.u64 PTX.
+        @kernel(arch="sm_90", grid=(1, 1, 1), block=(32, 1, 1))
+        def k():
+            t = reg.scalar(u64)
+            s = reg.scalar(u32)
+            ptx.mov(u64, t, ptx.special.globaltimer())
+            ptx.mov(u32, s, ptx.special.smid())
+            ptx.ret()
+
+        text = emit(k._trace())
+        assert "\tmov.u64 %rd0, %globaltimer;" in text
+        assert "\tmov.u32 %r0, %smid;" in text
+
+    def test_roundtrip_uses_accessors(self):
+        from pyptx.codegen import ptx_to_python
+
+        src = """
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry k() {
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    mov.u64 %rd1, %globaltimer;
+    mov.u32 %r1, %smid;
+    ret;
+}
+"""
+        code = ptx_to_python(src, kernel_name="k")
+        assert "ptx.special.globaltimer()" in code
+        assert "ptx.special.smid()" in code
+
+
+def _run_ptxas(text: str, arch: str):
+    return subprocess.run(
+        ["ptxas", f"-arch={arch}", "-o", "/dev/null", "-"],
+        input=text.encode(), capture_output=True,
+    )
+
+
+@pytest.mark.skipif(
+    shutil.which("ptxas") is None,
+    reason="ptxas not available",
+)
+class TestSpecialRegistersPtxas:
+    @pytest.mark.parametrize("arch", ["sm_90", "sm_120a"])
+    def test_every_accessor_assembles(self, arch):
+        @kernel(arch=arch, grid=(1, 1, 1), block=(32, 1, 1))
+        def k():
+            t64 = reg.scalar(u64)
+            t32 = reg.scalar(u32)
+            ptx.mov(u64, t64, ptx.special.globaltimer())
+            ptx.mov(u64, t64, ptx.special.clock64())
+            ptx.mov(u64, t64, ptx.special.gridid())
+            ptx.mov(u32, t32, ptx.special.globaltimer_lo())
+            ptx.mov(u32, t32, ptx.special.globaltimer_hi())
+            ptx.mov(u32, t32, ptx.special.smid())
+            ptx.mov(u32, t32, ptx.special.nsmid())
+            ptx.mov(u32, t32, ptx.special.dynamic_smem_size())
+            ptx.mov(u32, t32, ptx.special.total_smem_size())
+            ptx.mov(u32, t32, ptx.special.clock())
+            ptx.ret()
+
+        p = _run_ptxas(emit(k._trace()), arch)
+        assert p.returncode == 0, p.stderr.decode()
+
+    @pytest.mark.parametrize("arch", ["sm_90", "sm_120a"])
+    def test_sreg_families_assemble(self, arch):
+        @kernel(arch=arch, grid=(1, 1, 1), block=(32, 1, 1))
+        def k():
+            t32 = reg.scalar(u32)
+            t64 = reg.scalar(u64)
+            tb32 = reg.scalar(b32)
+            pflag = reg.scalar(pred)
+            ptx.mov(u32, t32, ptx.sreg("%lanemask_eq"))
+            ptx.mov(u32, t32, ptx.sreg("%cluster_ctarank"))
+            ptx.mov(u32, t32, ptx.sreg("%cluster_ctaid.x"))
+            ptx.mov(b32, tb32, ptx.sreg("%envreg0"))
+            ptx.mov(u32, t32, ptx.sreg("%pm0"))
+            ptx.mov(u64, t64, ptx.sreg("%pm3_64"))
+            ptx.mov(pred, pflag, ptx.sreg("%is_explicit_cluster"))
+            ptx.ret()
+
+        p = _run_ptxas(emit(k._trace()), arch)
+        assert p.returncode == 0, p.stderr.decode()
