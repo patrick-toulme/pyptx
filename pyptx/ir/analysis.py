@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from pyptx.ir.nodes import (
     AddressOperand,
+    BranchTargets,
     Instruction,
     Label,
     LabelOperand,
@@ -31,12 +32,13 @@ from pyptx.ir.nodes import (
 )
 
 # Opcodes that end a basic block by transferring control.
-_TERMINATORS = frozenset({"bra", "ret", "exit", "trap"})
+_TERMINATORS = frozenset({"bra", "brx", "ret", "exit", "trap"})
 # Opcodes with side effects / ordering constraints: never dead, never
 # reordered across each other (see optimize.list_schedule).
 SIDE_EFFECTING = frozenset({
-    "st", "atom", "red", "bar", "barrier", "membar", "fence", "bra", "ret",
-    "exit", "trap", "call", "vote", "mbarrier", "cp", "tcgen05", "mma", "wgmma",
+    "st", "atom", "red", "bar", "barrier", "membar", "fence", "bra", "brx",
+    "ret", "exit", "trap", "call", "vote", "mbarrier", "cp", "tcgen05",
+    "mma", "wgmma",
     "ld",  # loads can fault / alias; keep ordered w.r.t. stores conservatively
     "griddepcontrol", "elect", "shfl", "prmt.nc", "createpolicy",
 })
@@ -102,7 +104,11 @@ def instr_def_uses(instr: Instruction):
     complex_defs: list[str] = []
     op0_uses: list[str] = []
     if isinstance(op0, RegisterOperand):
-        scalar_def = op0.name
+        if instr.opcode == "brx":
+            # brx.idx index, tlist — the index register is READ, not written.
+            op0_uses = [op0.name]
+        else:
+            scalar_def = op0.name
     elif isinstance(op0, (VectorOperand, ParenthesizedOperand)):
         complex_defs = operand_reg_names(op0)
     else:
@@ -144,6 +150,7 @@ class CFG:
 def build_cfg(statements: list[Statement]) -> CFG:
     """Partition the flat Statement list into basic blocks and link them."""
     n = len(statements)
+    tables = branch_target_tables(statements)
     # 1. find block boundaries. A new block starts at index 0, at every Label,
     #    and right after every terminator.
     starts = {0}
@@ -184,6 +191,16 @@ def build_cfg(statements: list[Statement]) -> CFG:
                 blk.succs.append(label_to_block[tgt])
             if term.predicate is not None and blk.id + 1 < len(blocks):
                 blk.succs.append(blk.id + 1)  # conditional: fallthrough too
+        elif term is not None and term.opcode == "brx":
+            # Indirect branch: successors are the labels of the referenced
+            # .branchtargets list. An unresolvable list leaves the block
+            # without successors (see brx_targets_resolvable, which callers
+            # use to bail rather than act on a wrong CFG).
+            for tgt in brx_target_labels(term, tables) or ():
+                if tgt in label_to_block:
+                    blk.succs.append(label_to_block[tgt])
+            if term.predicate is not None and blk.id + 1 < len(blocks):
+                blk.succs.append(blk.id + 1)  # conditional: fallthrough too
         elif term is not None and term.opcode in ("ret", "exit", "trap"):
             pass  # no successors
         else:
@@ -205,6 +222,44 @@ def _branch_target(instr: Instruction) -> str | None:
         if isinstance(op, LabelOperand):
             return op.name
     return None
+
+
+def branch_target_tables(statements: list[Statement]) -> dict[str, tuple[str, ...]]:
+    """Map each .branchtargets list name to its labels (top level of body)."""
+    tables: dict[str, tuple[str, ...]] = {}
+    for s in statements:
+        if isinstance(s, BranchTargets):
+            tables[s.name] = s.labels
+    return tables
+
+
+def brx_target_labels(
+    instr: Instruction, tables: dict[str, tuple[str, ...]],
+) -> tuple[str, ...] | None:
+    """Labels a brx.idx can jump to, or None if its list is missing."""
+    name = _branch_target(instr)
+    if name is None:
+        return None
+    return tables.get(name)
+
+
+def brx_targets_resolvable(cfg: CFG) -> bool:
+    """True when every brx's target list exists and all its labels are
+    blocks in this CFG. Passes that need a sound CFG (liveness) use this
+    to leave functions with unresolvable dispatch tables alone."""
+    stmts = cfg.statements
+    tables = branch_target_tables(stmts)
+    for blk in cfg.blocks:
+        for k in blk.insts:
+            instr = stmts[k]
+            if instr.opcode != "brx":
+                continue
+            labels = brx_target_labels(instr, tables)
+            if labels is None:
+                return False
+            if any(t not in cfg.label_to_block for t in labels):
+                return False
+    return True
 
 
 def compute_liveness(cfg: CFG):
