@@ -10,6 +10,8 @@ the underlying PTX model explicit.
 The package is organized around a small number of public namespaces:
 
 - ``kernel``: the decorator used to trace a Python function into PTX
+- ``device_function``: reusable PTX device functions (``.func``) callable
+  from kernels and, via export, from CUDA C++
 - ``ptx``: instruction wrappers, control flow helpers, and PTX-specific
   structured sugar
 - ``reg``: register allocation and register-level arithmetic helpers
@@ -38,6 +40,8 @@ serve as the high-level entry point into each namespace.
 ## Public API
 
 - [`kernel`](#kernel)
+- [`device_function`](#device-function)
+- [`DeviceFunction`](#devicefunction)
 - [`reg`](#reg)
 - [`smem`](#smem)
 - [`ptx`](#ptx)
@@ -76,6 +80,113 @@ Can be used with or without arguments:
         arch="sm_90a",
     )
     def gemm(A, B, C, *, BM=128): ...
+
+<a id="device-function"></a>
+
+## `device_function`
+
+- Kind: `function`
+
+```python
+device_function(args: 'tuple[PtxType, ...]', return_type: 'PtxType | None' = None, *, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Callable[[Callable], DeviceFunction]'
+```
+
+Decorate a Python function as a reusable PTX device function.
+
+The body is written with the same explicit PTX DSL as kernels
+(``ptx.*``, ``reg.*``). Parameters bind to registers loaded from the
+declared scalar ``.param`` slots; the body returns the ``Reg`` holding
+the result (or nothing for ``return_type=None``).
+
+Args:
+    args: one 32/64-bit scalar PtxType per positional parameter, in
+        order (8/16-bit widths and pred are rejected).
+    return_type: scalar PtxType of the return value, or None for void.
+    arch: optional default target for external-use export (e.g. "sm_120").
+    version: optional PTX ISA version override for external-use export.
+
+Example:
+
+    @device_function(args=(u32,), return_type=u32)
+    def add_one(x):
+        r = reg.scalar(u32)
+        ptx.add(u32, r, x, 1)
+        return r
+
+<a id="devicefunction"></a>
+
+## `DeviceFunction`
+
+- Kind: `class`
+
+```python
+class DeviceFunction(fn: 'Callable', args: 'tuple[PtxType, ...]', return_type: 'PtxType | None', arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'
+```
+
+A traced PTX device function. Create with :func:`device_function`.
+
+### Members
+
+#### `function() -> 'Function'`
+
+- Kind: `method`
+
+Trace (once) and return the ``ir.nodes.Function``.
+
+The node has ``is_entry=False`` and external (``.visible``) linkage.
+The frozen result is cached and safe to share across modules.
+
+#### `extern_declaration() -> 'Function'`
+
+- Kind: `method`
+
+Return the ``.extern .func`` declaration for this function.
+
+Built from the declared signature alone — the body is not traced.
+Callers embed it in modules that reference, but do not define, this
+function; ptxas rejects calls without such a prototype. NVCC rdc
+spelling: parameter slots ``{name}_param_{i}``, the return slot is
+literally ``func_retval0``, and the directive ends with ``;``.
+
+#### `module(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'Module'`
+
+- Kind: `method`
+
+Build a standalone PTX module defining this device function.
+
+Device functions this one calls are referenced, not embedded: the
+module declares them ``.extern .func`` and their definitions must be
+supplied at link time (each callee exports its own module via its
+own ``module()``/``ptx()``, or is provided as a C++ cubin).
+
+#### `ptx(*, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'str'`
+
+- Kind: `method`
+
+Emit the device function as standalone PTX text.
+
+#### `cuda_declaration() -> 'str'`
+
+- Kind: `method`
+
+Generate the ``extern "C" __device__`` declaration for this function.
+
+The declaration binds to the *unmangled* symbol — NVCC keeps
+``extern "C" __device__`` functions unmangled in SASS while kernels
+are C++-mangled — so it must stay ``extern "C"``.
+
+#### `export(*, path: 'str | None' = None, header: 'str | None' = None, arch: 'str | None' = None, version: 'tuple[int, int] | None' = None) -> 'None'`
+
+- Kind: `method`
+
+Export the device function as a PTX file and/or a CUDA header.
+
+Args:
+    path: destination for the standalone ``.ptx`` module.
+    header: destination for the ``extern "C"`` ``.cuh`` declaration.
+    arch: target arch, e.g. ``"sm_120"`` (falls back to the
+        decorator's ``arch=``).
+    version: PTX ISA version override for external-use export.
 
 <a id="reg"></a>
 
@@ -256,7 +367,7 @@ INTERLEAVED — CUTLASS interleaved layout
 
 - Kind: `attribute`
 
-No docstring yet.
+The type of the None singleton.
 
 #### `tma_rank`
 
@@ -275,7 +386,8 @@ If x is not a number or if base is given, then x must be a string,
 bytes, or bytearray instance representing an integer literal in the
 given base.  The literal can be preceded by '+' or '-' and be surrounded
 by whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.
-Base 0 means to interpret the base from the string as an integer literal.
+Base 0 means to interpret the base from the string as an integer
+iteral.
 >>> int('0b100', base=0)
 4
 
@@ -285,9 +397,7 @@ Base 0 means to interpret the base from the string as an integer literal.
 
 - Value: `False`
 
-bool(x) -> bool
-
-Returns True when the argument x is true, False otherwise.
+Returns True when the argument is true, False otherwise.
 The builtins True and False are the only two instances of the class bool.
 The class bool is a subclass of the class int, and cannot be subclassed.
 

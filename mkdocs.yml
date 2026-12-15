@@ -51,6 +51,7 @@ nav:
   - Guides:
       - First Kernel: guides/first-kernel.md
       - PTX Namespace: guides/ptx-namespace.md
+      - Device Functions: guides/device-functions.md
       - Shared Memory: guides/smem.md
       - Tiles, Layouts, and TMA: guides/tiles-layouts-tma.md
       - Mbarriers and Async Sync: guides/mbarriers.md

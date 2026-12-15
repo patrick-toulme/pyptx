@@ -231,6 +231,7 @@ high-level IR. If you want "a compiler to target", use Triton or Pallas.
 
 - :material-rocket-launch: **[Getting started](getting-started.md)** — mental model + first kernel
 - :material-school: **[First kernel guide](guides/first-kernel.md)** — authoring a real kernel
+- :material-puzzle: **[Device functions](guides/device-functions.md)** — reusable PTX functions for kernels and CUDA C++
 - :material-format-list-bulleted: **[Examples](examples/index.md)** — RMS norm, SwiGLU, GEMM, FA
 - :material-api: **[API reference](api/index.md)** — every namespace, every helper
 - :material-speedometer: **[Performance](performance.md)** — H100 + B200 benchmarks

@@ -232,7 +232,7 @@ def gvn_invariant(statements: list[Statement]) -> list[Statement]:
         if isinstance(s, Label):
             entry_end = i
             break
-        if isinstance(s, Instruction) and s.opcode in ("bra", "ret", "call"):
+        if isinstance(s, Instruction) and s.opcode in ("bra", "brx", "ret", "call"):
             entry_end = i
             break
 
@@ -394,7 +394,7 @@ def _rewrite_gvn(statements, canon, folded, invariant, entry_end, inv_defs):
 # it should be trusted to help rather than raise register pressure.
 # ---------------------------------------------------------------------------
 
-_BLOCK_ENDERS = frozenset({"bra", "ret", "call", "exit", "brkpt", "trap"})
+_BLOCK_ENDERS = frozenset({"bra", "brx", "ret", "call", "exit", "brkpt", "trap"})
 
 
 def _ty_str(ty) -> str:
@@ -439,7 +439,11 @@ def _def_and_uses(instr: Instruction):
     complex_defs: list[str] = []
     op0_uses: list[str] = []
     if isinstance(op0, RegisterOperand):
-        def_reg = op0.name
+        if instr.opcode == "brx":
+            # brx.idx index, tlist — the index register is READ, not written.
+            op0_uses = [op0.name]
+        else:
+            def_reg = op0.name
     elif isinstance(op0, (VectorOperand, ParenthesizedOperand)):
         complex_defs = _operand_reg_names(op0)
     else:
@@ -605,13 +609,19 @@ def dead_code_eliminate(statements: list[Statement]) -> list[Statement]:
     """Remove pure instructions whose (non-special, scalar) result is dead."""
     from pyptx.ir.analysis import (
         build_cfg, compute_liveness, liveness_at_instructions,
-        instr_def_uses, is_special_reg, SIDE_EFFECTING,
+        instr_def_uses, is_special_reg, SIDE_EFFECTING, brx_targets_resolvable,
     )
     stmts = list(statements)
     changed = True
     while changed:
         changed = False
         cfg = build_cfg(stmts)
+        if not brx_targets_resolvable(cfg):
+            # A brx whose dispatch table (or one of its labels) is missing
+            # leaves its block without successors, which under-approximates
+            # liveness and could delete defs used only via the brx. Leave
+            # the function alone rather than corrupt it.
+            return statements
         _, live_out = compute_liveness(cfg)
         live_after = liveness_at_instructions(cfg, live_out)
         dead: set[int] = set()
@@ -656,10 +666,14 @@ def allocate_registers(statements: list[Statement]) -> list[Statement]:
     cfg = build_cfg(statements)
     # SAFETY: every branch target must resolve, or liveness is unsound; and
     # `call` has a nonstandard def/use shape we don't model -> bail on both.
+    # `brx` is an indirect branch through a .branchtargets table whose
+    # successors we choose not to certify here -> leave the body alone.
     for blk in cfg.blocks:
         for k in blk.insts:
             instr = statements[k]
             if instr.opcode == "call":
+                return statements
+            if instr.opcode == "brx":
                 return statements
             if instr.opcode == "bra":
                 tgt = _branch_target(instr)
@@ -838,7 +852,7 @@ def list_schedule(statements: list[Statement]) -> list[Statement]:
 
         se = [i for i in range(m) if instrs[i].opcode in SIDE_EFFECTING]
         term_local = None
-        if instrs and instrs[-1].opcode in ("bra", "ret", "exit", "trap"):
+        if instrs and instrs[-1].opcode in ("bra", "brx", "ret", "exit", "trap"):
             term_local = m - 1
 
         # dependence edges pred -> succ (succ must come after pred)
@@ -1107,7 +1121,12 @@ def verify_body(statements: list[Statement]) -> list[str]:
                 declared_prefix.add(s.name)
     defined: set[str] = set()
     for s in statements:
-        if isinstance(s, Instruction) and s.operands and isinstance(s.operands[0], RegisterOperand):
+        if (
+            isinstance(s, Instruction)
+            and s.opcode != "brx"  # brx reads its operand[0], never writes it
+            and s.operands
+            and isinstance(s.operands[0], RegisterOperand)
+        ):
             defined.add(s.operands[0].name)
     for s in statements:
         if not isinstance(s, Instruction):
@@ -1115,6 +1134,9 @@ def verify_body(statements: list[Statement]) -> list[str]:
         uses: list[str] = []
         for op in s.operands[1:]:
             uses += _operand_reg_names(op)
+        if s.opcode == "brx" and s.operands and isinstance(s.operands[0], RegisterOperand):
+            # brx.idx index, tlist — operand[0] is the index register (read).
+            uses.append(s.operands[0].name)
         if s.predicate is not None and isinstance(getattr(s.predicate, "register", None), str):
             uses.append(s.predicate.register)
         for u in uses:
