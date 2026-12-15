@@ -390,7 +390,8 @@ class Kernel:
         )
 
         # Specialization cache: key -> Module
-        self._cache: dict[tuple, Module] = {}
+        self._cache: dict[tuple, tuple[Module, int]] = {}
+        self._last_trace_smem = 0
 
         # Cubin cache (keyed by concrete input shapes + template kwargs + arch)
         self._cubin_handles: dict[tuple, int] = {}
@@ -645,7 +646,9 @@ class Kernel:
         key = tuple(key_parts)
         cached = self._cache.get(key)
         if cached is not None:
-            return cached
+            module, cached_smem = cached
+            self._last_trace_smem = cached_smem
+            return module
 
         positional = self._bind_positional(
             resolved_kwargs=resolved,
@@ -679,6 +682,9 @@ class Kernel:
                 tma_names: tuple[str, ...] = tuple(
                     getattr(ctx, "tma_tensor_names", []) or ()
                 )
+                # simulate() re-traces too and needs the same list (its
+                # descriptor synthesis must match the emitted param order).
+                self._last_tma_names = tma_names
 
                 # Entry param list: one .param .u64 per positional arg so the
                 # buffer pointers JAX passes in are visible inside the kernel,
@@ -792,7 +798,7 @@ class Kernel:
             self._tma_names_by_module_id: dict[int, tuple[str, ...]] = {}
         self._tma_names_by_module_id[id(module)] = tma_names
 
-        self._cache[key] = module
+        self._cache[key] = (module, self._last_trace_smem)
         return module
 
     # -- Public inspection API ---------------------------------------------
@@ -809,6 +815,180 @@ class Kernel:
         """
         module = self._trace(**kwargs)
         return self._emit_optimized(module)
+
+    def simulate(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the kernel on the CPU simulator (pyptx.sim) — no GPU needed.
+
+        Positional args are numpy arrays matching in_specs; outputs are
+        allocated per out_specs and returned (a single array, or a tuple).
+        kwargs are template params / shape variables / raw params, exactly
+        like __call__.
+
+        Numerics are bit-exact IEEE-754 (pure-Python softfloat core);
+        control flow is the full SIMT warp-token model. This executes the
+        actual emitted PTX artifact: trace → emit → parse → interpret.
+
+        Special kwargs: `chaos` (seeded-random scheduling for race hunting)
+        and `strict_async` (cp.async lands at wait/commit vs. at issue).
+        The rest are template params / shape variables, exactly like
+        __call__.
+
+        Usage:
+            out = my_kernel.simulate(a, b)   # like my_kernel(a, b), on CPU
+        """
+        chaos = kwargs.pop("chaos", None)
+        strict_async = kwargs.pop("strict_async", True)
+        import numpy as np
+        from pyptx.parser.parser import parse
+        from pyptx.sim import Engine, Program, SimError
+        from pyptx.sim.state import TmaDescriptor
+
+        # Fake addresses for sim-side TMA descriptors: far from the arena,
+        # 128 bytes apart like the real blobs.
+        _TMA_DESC_BASE = 0x5A7A_0000
+        tma_names: tuple[str, ...] = getattr(self, "_last_tma_names", ())
+        from pyptx.specs import _PTX_TO_NUMPY_DTYPE
+
+        if not self._in_specs:
+            raise NotImplementedError(
+                f"Kernel {self._fn.__name__} has no in_specs — simulate() "
+                f"requires declaring in_specs / out_specs on the @kernel "
+                f"decorator. Use .ptx() to inspect the traced PTX."
+            )
+        input_arrays = list(args[: len(self._in_specs)])
+        if len(args) != len(self._in_specs):
+            raise TypeError(
+                f"Kernel {self._fn.__name__} expected {len(self._in_specs)} "
+                f"input arrays, got {len(args)}"
+            )
+
+        envs: list[dict[str, int]] = []
+        for arr, spec in zip(input_arrays, self._in_specs):
+            envs.append(spec.extract_env(tuple(int(d) for d in arr.shape)))
+        shape_env = unify_envs(envs)
+
+        template_overrides, caller_shape_kwargs, raw_param_kwargs = \
+            self._split_kwargs(kwargs)
+        template_kwargs = dict(self._template_defaults)
+        template_kwargs.update(template_overrides)
+        if self._raw_params:
+            raw_param_values = self._resolve_callable_raw_params(
+                shape_env={**shape_env, **caller_shape_kwargs},
+                template_kwargs=template_kwargs,
+                raw_param_kwargs=raw_param_kwargs,
+            )
+        else:
+            raw_param_values = ()
+
+        module = self._trace(_shape_env=shape_env, **template_kwargs)
+        program = Program(parse(self._emit_optimized(module)))
+        entry = program.entry()
+        grid = self._resolve_grid(shape_env)
+        # extern .shared budgets come from the decorator's smem= (the GPU
+        # launch path does the same max()); traced dynamic allocs from
+        # _last_trace_smem.
+        dyn_smem = max(getattr(self, "_smem", 0) or 0,
+                       getattr(self, "_last_trace_smem", 0))
+
+        tma_names: tuple[str, ...] = getattr(self, "_last_tma_names", ())
+        n_expected = (len(self._in_specs) + len(self._out_specs)
+                      + len(raw_param_values) + len(tma_names))
+        if len(entry.params) != n_expected:
+            raise SimError(
+                f"simulate(): traced PTX for {self._fn.__name__} has "
+                f"{len(entry.params)} params but the kernel declares "
+                f"{len(self._in_specs)} inputs + {len(self._out_specs)} "
+                f"outputs + {len(raw_param_values)} raw params "
+                f"+ {len(getattr(self, '_last_tma_names', ()))} TMA descriptors"
+            )
+
+        out_arrays = []
+        for spec in self._out_specs:
+            shape = spec.resolve_shape(shape_env)
+            dtype = np.dtype(_PTX_TO_NUMPY_DTYPE[spec.dtype.name]
+                             if spec.dtype.name != "bf16" else "uint16")
+            # bf16 has no numpy dtype: out tiles are uint16 bit patterns,
+            # matching how bf16 inputs are passed (raw bits, like M4).
+            out_arrays.append(np.zeros(shape, dtype=dtype))
+
+        buffers: dict[int, bytes] = {}
+        for i, arr in enumerate([*input_arrays, *out_arrays]):
+            buffers[i] = np.ascontiguousarray(arr).tobytes()
+        # Raw params land after the buffer params, in declaration order;
+        # their values arrive pre-packed (little-endian bits) from
+        # _resolve_callable_raw_params.
+        scalars: dict[int, bytes] = {}
+        for j, (_raw_type, _pname, bits, size) in enumerate(raw_param_values):
+            scalars[len(input_arrays) + len(out_arrays) + j] = \
+                int(bits).to_bytes(size, "little")
+
+        # TMA descriptors: the body called <tensor>.tma_desc(), so the entry
+        # takes one trailing .param .u64 per tensor.  The simulator resolves
+        # the descriptor from a registry keyed by the pointer value; the
+        # tensor's global base is patched in once the engine places buffers.
+        tma_descs: dict[int, Any] = {}
+        for k, tname in enumerate(tma_names):
+            if tname not in self._positional_names:
+                raise SimError(
+                    f"simulate(): .tma_desc() was called on {tname!r}, which "
+                    f"is not one of the kernel's positional tensors"
+                )
+            spec_idx = self._positional_names.index(tname)
+            spec = self._in_specs[spec_idx]
+            shape = spec.resolve_shape(shape_env)
+            if spec.tma_rank != 2 or len(shape) != 2:
+                raise SimError(
+                    f"simulate(): TMA tensor {tname!r} has rank {len(shape)} "
+                    f"(tma_rank={spec.tma_rank}) — the simulator supports "
+                    f"rank-2 descriptors for now"
+                )
+            from pyptx.specs import Layout
+            swizzle = {Layout.TMA_128B: "128B", Layout.TMA_64B: "64B",
+                       Layout.TMA_32B: "32B"}.get(spec.layout)
+            if spec.layout not in (Layout.ROW,) and swizzle is None:
+                raise SimError(
+                    f"simulate(): TMA tensor {tname!r} uses layout "
+                    f"{spec.layout} — only Layout.ROW and the TMA_*B "
+                    f"swizzles are supported"
+                )
+            elem = spec.dtype.bits // 8
+            box = (shape[0], shape[1]) if spec.tma_box is None else (
+                int(spec.tma_box[0]), int(spec.tma_box[1]))
+            strides = (shape[1], 1)
+            desc_addr = _TMA_DESC_BASE + k * 128
+            tma_descs[desc_addr] = TmaDescriptor(
+                shape=tuple(int(s) for s in shape),
+                strides=strides,
+                elem_size=elem,
+                box=box,
+                base=0,
+                base_buffer=tname,
+                layout="row",
+                swizzle=swizzle,
+            )
+            scalars[len(input_arrays) + len(out_arrays)
+                    + len(raw_param_values) + k] = \
+                desc_addr.to_bytes(8, "little")
+
+        engine = Engine(program, entry=entry.name, grid=grid, block=self._block,
+                        params=scalars, buffers=buffers, dyn_smem=dyn_smem,
+                        chaos=chaos, strict_async=strict_async,
+                        tma_descriptors=tma_descs)
+        result = engine.run()
+
+        outs = []
+        param_names = [p.name for p in entry.params]
+        for i, arr in enumerate(out_arrays):
+            name = param_names[len(input_arrays) + i]
+            data = result.buffers.get(name)
+            if data is None:
+                raise SimError(
+                    f"simulate(): output param {name!r} was not written back"
+                )
+            outs.append(
+                np.frombuffer(data, dtype=arr.dtype).reshape(arr.shape).copy()
+            )
+        return outs[0] if len(outs) == 1 else tuple(outs)
 
     def _emit_optimized(self, module) -> str:
         """Emit PTX, optionally running the IR optimization pipeline.

@@ -169,7 +169,10 @@ class TestWgmmaWideKMajor:
             ptx.inst.mov.b64(sink, desc)
             ptx.ret()
         ptx_text = _emit_ptx(k)
-        assert ".shared .align 128 .b8 smem_" in ptx_text
+        # B128 swizzle atom = 1024B: the default alignment for swizzled
+        # GMMA tiles is the atom size, so absolute addresses stay
+        # atom-aligned (a hard requirement of the swizzle pattern).
+        assert ".shared .align 1024 .b8 smem_" in ptx_text
         assert "mov.b64 %rd" in ptx_text
 
 

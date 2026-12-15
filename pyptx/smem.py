@@ -269,7 +269,10 @@ def alloc(
     byte_count = element_count * (dtype.bits // 8)
 
     if align is None:
-        align = 128  # default alignment for shared memory
+        # Swizzled GMMA tiles need swizzle-atom alignment (see
+        # alloc_with_layout below).
+        align = {"128B": 1024, "64B": 512, "32B": 256}.get(swizzle, 128)
+        # default alignment for shared memory
 
     off = ctx.dyn_smem_offset
     if align > 0 and off % align != 0:
@@ -381,7 +384,12 @@ def alloc_with_layout(
     byte_count = element_count * (dtype.bits // 8)
 
     if align is None:
-        align = 128
+        # A swizzled GMMA tile must sit on its swizzle-atom boundary: the
+        # TMA landing / wgmma read swizzle permutes 16B chunks relative to
+        # absolute addresses, which is only self-consistent when the tile
+        # base is atom-aligned (8 rows x row width).  This is a hardware
+        # requirement too, not just a simulator one.
+        align = {"128B": 1024, "64B": 512, "32B": 256}.get(swizzle, 128)
 
     # Track dynamic SMEM offset (same as alloc())
     off = ctx.dyn_smem_offset

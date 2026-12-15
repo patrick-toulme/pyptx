@@ -27,3 +27,23 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -e ".[dev]"
       - run: pytest tests/ --ignore=tests/test_external_corpus.py -q
+
+  # GPU-optional sim-vs-hardware conformance.  Everything it runs
+  # self-skips without a GPU (tests/test_sim_testing.py raises
+  # unittest.SkipTest, tests/test_gpu_execution.py is @_GPU_REQUIRED),
+  # so this job only activates when the repository defines the
+  # GPU_RUNNER variable with a self-hosted runner label.  On such a
+  # runner it checks that the simulator and the real device agree on
+  # the same emitted PTX — the sim's own conformance harness.
+  test-gpu:
+    name: "GPU conformance (sim vs hardware)"
+    runs-on: ${{ vars.GPU_RUNNER }}
+    if: vars.GPU_RUNNER != ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,jax]"
+      - run: python pyptx/_shim/auto_build.py
+      - run: pytest tests/test_sim_testing.py tests/test_gpu_execution.py -q
