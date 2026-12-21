@@ -273,6 +273,42 @@ class TestControlFlow:
             # @!p bra $else, mov 1, bra $end, $else:, mov 0, $end:
             assert len(ctx.statements) == 6
 
+    def test_loop_break(self):
+        """A break emits its bra at the site and the end label after the
+        loop's back edge."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            done = reg.scalar(pred)
+            r = reg.array(b32, 2)
+            with ptx.loop("L") as tiles:
+                ptx.mov(b32, r[0], 1)
+                tiles.break_(pred=done)
+                ptx.mov(b32, r[1], 2)
+            # L:, mov 1, bra L_end (pred done), mov 2, bra.uni L, L_end:
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["mov", "bra", "mov", "bra"]
+            assert insts[1].operands[0].name == "L_end"
+            assert insts[3].operands[0].name == "L"
+            assert insts[3].modifiers == (".uni",)
+            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
+            assert labels == ["L", "L_end"]
+
+    def test_loop_without_break_keeps_its_ptx(self):
+        """No break, no end label: the loop emits only its own label."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            keep = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with ptx.loop("L", pred=keep):
+                ptx.mov(b32, r[0], 1)
+            # L:, mov 1, @keep bra L:
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["mov", "bra"]
+            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
+            assert labels == ["L"]
+
     def test_range(self):
         with trace_scope() as ctx:
             for k in ptx.range_(0, 256, 64):

@@ -638,8 +638,26 @@ def scope() -> Generator[None, None, None]:
         ctx.emit(RawLine(text="}"))
 
 
+class Loop:
+    """The handle of a ``ptx.loop``: ``break_()`` leaves it from the middle.
+
+    A break emits ``bra <label>_end`` at its site, and the ``<label>_end:``
+    label is emitted after the loop's back edge, and only when a break ran —
+    so a loop that never breaks keeps the PTX it always emitted.
+    """
+
+    def __init__(self, label_name: str) -> None:
+        self.label_name = label_name
+        self.broken = False
+
+    def break_(self, pred: "Reg | NegPred | None" = None) -> None:
+        """Emit ``bra <label>_end``, taken when pred holds (or always)."""
+        _emit("bra", (), (LabelOperand(f"{self.label_name}_end"),), pred=pred)
+        self.broken = True
+
+
 @contextmanager
-def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[None, None, None]:
+def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """Emit a PTX loop: ``label: ... @pred bra label;``
 
     The label is emitted on entry, and a conditional backward branch
@@ -656,14 +674,29 @@ def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[N
         with ptx.loop("tile_loop"):
             # ... body ...
             # emits: bra.uni tile_loop;
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves
+    the loop from its middle::
+
+        with ptx.loop("tile_loop") as tiles:
+            take()
+            tiles.break_(pred=done)
+            run(taken)
+
+    A break emits ``bra tile_loop_end`` at its site, and the
+    ``tile_loop_end:`` label lands after the loop's back edge — the breaks
+    and the fall-through meet there.
     """
     ctx = get_ctx()
+    handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
-    yield
+    yield handle
     if pred is not None:
         _emit("bra", (), (LabelOperand(label_name),), pred=pred)
     else:
         _emit("bra", (".uni",), (LabelOperand(label_name),))
+    if handle.broken:
+        ctx.emit(Label(name=f"{label_name}_end"))
 
 
 class PipelineState:
