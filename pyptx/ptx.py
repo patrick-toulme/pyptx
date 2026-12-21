@@ -657,11 +657,13 @@ class Loop:
 
 
 @contextmanager
-def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
+def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """Emit a PTX loop: ``label: ... @pred bra label;``
 
     The label is emitted on entry, and a conditional backward branch
-    is emitted on exit. The body goes inside the ``with`` block.
+    is emitted on exit. The body goes inside the ``with`` block. A label
+    that names itself keeps that name; one that omits it takes a fresh
+    ``$_loop_N``.
 
     Usage::
 
@@ -688,6 +690,8 @@ def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[L
     and the fall-through meet there.
     """
     ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("loop")
     handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
     yield handle
