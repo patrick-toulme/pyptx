@@ -76,8 +76,27 @@ def is_special_reg(name: str) -> bool:
     return any(
         s in name for s in ("tid", "ctaid", "ntid", "nctaid", "laneid",
                             "clock", "cluster", "smid", "warpid", "lanemask",
-                            "gridid", "%p")
+                            "gridid", "globaltimer", "smem_size", "envreg",
+                            "%p")
     ) and not name[1:2].isdigit()
+
+
+# Special registers whose value changes on every read: the clocks, the
+# timers and the performance counters. A read of one of these is a
+# timestamp / counter *sample* — the optimizer must not merge two reads,
+# hoist a read out of a loop, or move it across a memory operation.
+# Stable identity registers (%smid, %warpid, %tid, ...) are deliberately
+# absent: they are treated as values, so duplicate reads fold to one.
+# The PTX ISA hedges %warpid exactly like %smid ("may change ... following
+# preemption"), so the line between them is pragmatic, not spec-based:
+# their uses want value semantics, and a kernel that needs a stable warp
+# index computes it from %ctaid/%tid as the ISA recommends.
+_VOLATILE_SREGS = ("clock", "globaltimer", "%pm")
+
+
+def is_volatile_sreg(name: str) -> bool:
+    """True for special registers that return a new value on every read."""
+    return name.startswith("%") and any(s in name for s in _VOLATILE_SREGS)
 
 
 def instr_def_uses(instr: Instruction):

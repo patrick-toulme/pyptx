@@ -37,7 +37,20 @@ from pyptx.ir.nodes import (
 )
 from pyptx.reg import NegPred, PipeRef, Reg, RegArray
 from pyptx.smem import MbarrierRef, SharedAlloc, SharedSlice
-from pyptx.types import PtxType, e2m1, e2m3, e3m2, e4m3, e5m2, ue4m3, ue8m0
+from pyptx.types import (
+    PtxType,
+    b32,
+    e2m1,
+    e2m3,
+    e3m2,
+    e4m3,
+    e5m2,
+    pred,
+    u32,
+    u64,
+    ue4m3,
+    ue8m0,
+)
 
 
 # ===================================================================
@@ -278,10 +291,104 @@ class _Special:
         from pyptx.types import u32
         return Reg("%clock", u32)
 
+    def globaltimer(self) -> Reg:
+        """%globaltimer: u64 nanoseconds since an arbitrary origin,
+        one clock for every SM."""
+        return Reg("%globaltimer", u64)
+
+    def globaltimer_lo(self) -> Reg:
+        """%globaltimer_lo: the lower 32 bits of %globaltimer."""
+        return Reg("%globaltimer_lo", u32)
+
+    def globaltimer_hi(self) -> Reg:
+        """%globaltimer_hi: the upper 32 bits of %globaltimer."""
+        return Reg("%globaltimer_hi", u32)
+
+    def clock64(self) -> Reg:
+        """%clock64: u64 SM cycle counter."""
+        return Reg("%clock64", u64)
+
+    def smid(self) -> Reg:
+        """%smid: the SM the CTA runs on; stable for the CTA's lifetime."""
+        return Reg("%smid", u32)
+
+    def nsmid(self) -> Reg:
+        """%nsmid: an upper bound on %smid, not the SM count."""
+        return Reg("%nsmid", u32)
+
+    def gridid(self) -> Reg:
+        """%gridid: u64 identifier that tells launches apart."""
+        return Reg("%gridid", u64)
+
+    def dynamic_smem_size(self) -> Reg:
+        """%dynamic_smem_size: u32 dynamically-allocated shared memory
+        bytes; lets the scheduler check its smem window."""
+        return Reg("%dynamic_smem_size", u32)
+
+    def total_smem_size(self) -> Reg:
+        """%total_smem_size: u32 total shared memory bytes per CTA."""
+        return Reg("%total_smem_size", u32)
+
 special = _Special()
 
 
-def sreg(name: str) -> Reg:
+# PTX types of the predefined special registers (PTX ISA ch. 10).
+# Registers that are not listed here — and do not match the
+# parameterized families in `_sreg_dtype` — are u32.
+_SREG_DTYPES: dict[str, PtxType] = {
+    # clocks and timers
+    "%clock_hi": u32,
+    "%clock64": u64,
+    "%globaltimer": u64,
+    "%globaltimer_lo": u32,
+    "%globaltimer_hi": u32,
+    # grid / SM identity
+    "%smid": u32,
+    "%nsmid": u32,
+    "%gridid": u64,
+    # shared memory window
+    "%dynamic_smem_size": u32,
+    "%total_smem_size": u32,
+    # lane masks
+    "%lanemask_eq": u32,
+    "%lanemask_le": u32,
+    "%lanemask_lt": u32,
+    "%lanemask_ge": u32,
+    "%lanemask_gt": u32,
+    # cluster
+    "%clusterid.x": u32, "%clusterid.y": u32, "%clusterid.z": u32,
+    "%nclusterid.x": u32, "%nclusterid.y": u32, "%nclusterid.z": u32,
+    "%cluster_ctaid.x": u32, "%cluster_ctaid.y": u32, "%cluster_ctaid.z": u32,
+    "%cluster_nctaid.x": u32, "%cluster_nctaid.y": u32, "%cluster_nctaid.z": u32,
+    "%cluster_ctarank": u32,
+    "%cluster_nctarank": u32,
+    "%is_explicit_cluster": pred,
+}
+
+
+def _sreg_dtype(name: str) -> PtxType | None:
+    """Type of a special register, or None when unknown.
+
+    Handles the parameterized families (%envreg<32>, %pm<8>,
+    %pm<8>_64) that cannot live in the plain name table.
+    """
+    dt = _SREG_DTYPES.get(name)
+    if dt is not None:
+        return dt
+    if name.startswith("%envreg") and name[len("%envreg"):].isdigit():
+        return b32  # %envreg0 .. %envreg31, .b32
+    if name.startswith("%pm"):
+        body = name[len("%pm"):]
+        if body.endswith("_64"):
+            digits = body[:-len("_64")]
+            if digits.isdigit() and int(digits) < 8:
+                return u64  # %pm0_64 .. %pm7_64, .u64
+        if body.isdigit() and int(body) < 8:
+            return u32  # %pm0 .. %pm7, .u32
+    return None
+
+
+def sreg(name: str, dtype: PtxType | None = None) -> Reg:
     """Reference any PTX special register by name.
 
     Usage:
@@ -289,10 +396,16 @@ def sreg(name: str) -> Reg:
         ptx.sreg("%clusterid.x")
         ptx.sreg("%smid")
 
+    The register's PTX type comes from the special-register table, so
+    width checks see e.g. %globaltimer as u64 rather than u32. Pass
+    ``dtype`` to override the table; an unknown name without ``dtype``
+    is u32.
+
     For common ones, prefer ptx.special.tid.x() etc.
     """
-    from pyptx.types import u32
-    return Reg(name, u32)
+    if dtype is None:
+        dtype = _sreg_dtype(name) or u32
+    return Reg(name, dtype)
 
 
 def loc(file_idx: int, line: int, col: int = 0) -> None:

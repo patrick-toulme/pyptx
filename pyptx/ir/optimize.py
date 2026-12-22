@@ -186,10 +186,13 @@ def _operand_reg_names(op) -> list[str]:
 
 
 def _is_special_reg(name: str) -> bool:
-    # %tid, %ctaid, %ntid, %laneid, %clock, %cluster*, params -> stable.
+    # %tid, %ctaid, %ntid, %laneid, %clock, %cluster*, params — never
+    # allocated. Volatility is a separate axis: see is_volatile_sreg.
     return name.startswith("%") and any(
         s in name for s in ("tid", "ctaid", "ntid", "nctaid", "laneid",
-                             "clock", "cluster", "smid", "warpid", "%p")
+                             "clock", "cluster", "smid", "warpid", "lanemask",
+                             "gridid", "globaltimer", "smem_size", "envreg",
+                             "%p")
     ) and not name[1:2].isdigit()
 
 
@@ -214,6 +217,8 @@ def gvn_invariant(statements: list[Statement]) -> list[Statement]:
     arithmetic, identity `add x,y,0`) by keeping one canonical value,
     hoisted into the entry region so it dominates every use.
     """
+    from pyptx.ir.analysis import is_volatile_sreg
+
     # 1. def counts and first def index (operand[0]-as-register over-counts,
     #    which is safe: a mis-counted "def" only makes a reg look multi-def,
     #    excluding it from the invariant set -> conservative).
@@ -254,7 +259,12 @@ def gvn_invariant(statements: list[Statement]) -> list[Statement]:
             ok = True
             for op in s.operands[1:]:
                 for rn in _operand_reg_names(op):
-                    if rn in invariant or _is_special_reg(rn):
+                    # A volatile sreg (%clock, %globaltimer, %pm*) yields a
+                    # new value on every read: an instruction reading one is
+                    # NOT invariant — it must neither be merged with a
+                    # sibling read nor hoisted out of a loop.
+                    if rn in invariant or (_is_special_reg(rn)
+                                           and not is_volatile_sreg(rn)):
                         continue
                     ok = False
                     break
@@ -785,7 +795,10 @@ def allocate_registers(statements: list[Statement]) -> list[Statement]:
 # the strict Python program order the trace emits. Preserves semantics by
 # honoring every register RAW/WAR/WAW dependence and keeping all
 # side-effecting instructions (memory, barriers, control) in their original
-# relative order. Priority is the latency-weighted critical path (longest-
+# relative order. A read of a volatile special register (%clock,
+# %globaltimer, %pm*) joins that side-effect chain too: a stamp means
+# "now, between these two stores", so it is never moved across one.
+# Priority is the latency-weighted critical path (longest-
 # path-first), the textbook list-scheduling heuristic.
 #
 # ptxas re-schedules too, so this is a modest lever; but a cleaner starting
@@ -807,7 +820,8 @@ def _op_latency(opcode: str) -> int:
 
 def list_schedule(statements: list[Statement]) -> list[Statement]:
     """Latency-oriented list scheduling within each basic block."""
-    from pyptx.ir.analysis import build_cfg, instr_def_uses, is_special_reg, SIDE_EFFECTING
+    from pyptx.ir.analysis import (build_cfg, instr_def_uses, is_special_reg,
+                                   is_volatile_sreg, SIDE_EFFECTING)
 
     cfg = build_cfg(statements)
     result = list(statements)
@@ -819,9 +833,14 @@ def list_schedule(statements: list[Statement]) -> list[Statement]:
         instrs = [statements[k] for k in slots]
         m = len(instrs)
 
-        # reads/writes per instruction (conservative for predication)
+        # reads/writes per instruction (conservative for predication).
+        # `stamps` marks instructions that read a volatile sreg (%clock,
+        # %globaltimer, %pm*): a stamp means "now", so it is ordered with
+        # the memory operations around it like a side-effecting op and
+        # never scheduled across a store or load.
         reads: list[set[str]] = []
         writes: list[set[str]] = []
+        stamps: list[bool] = []
         for ins in instrs:
             sdef, cdefs, uses, pred = instr_def_uses(ins)
             r = {x for x in uses if not is_special_reg(x)}
@@ -835,8 +854,10 @@ def list_schedule(statements: list[Statement]) -> list[Statement]:
                 r |= w  # conditional write also depends on the old value
             reads.append(r)
             writes.append(w)
+            stamps.append(any(is_volatile_sreg(x) for x in uses))
 
-        se = [i for i in range(m) if instrs[i].opcode in SIDE_EFFECTING]
+        se = [i for i in range(m)
+              if instrs[i].opcode in SIDE_EFFECTING or stamps[i]]
         term_local = None
         if instrs and instrs[-1].opcode in ("bra", "ret", "exit", "trap"):
             term_local = m - 1
