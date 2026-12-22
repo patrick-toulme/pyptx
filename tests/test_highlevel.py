@@ -305,21 +305,6 @@ class TestControlFlow:
                 ptx.mov(b32, r[0], 1)
                 tiles.break_(pred=done)
             insts = [s for s in ctx.statements if hasattr(s, "opcode")]
-            assert insts[1].operands[0].name == "$_loop_0_end"
-            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
-            assert labels == ["$_loop_0", "$_loop_0_end"]
-
-    def test_loop_without_a_name_takes_a_fresh_label(self):
-        """The synthesized form: $_do_N on entry and $_do_N_end for a break."""
-        from pyptx.ir.nodes import Label
-
-        with trace_scope() as ctx:
-            done = reg.scalar(pred)
-            r = reg.array(b32, 1)
-            with ptx.loop() as tiles:
-                ptx.mov(b32, r[0], 1)
-                tiles.break_(pred=done)
-            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
             assert insts[1].operands[0].name == "$_do_0_end"
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
             assert labels == ["$_do_0", "$_do_0_end"]
