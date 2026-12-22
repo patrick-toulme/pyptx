@@ -783,9 +783,19 @@ class Loop:
     def __init__(self, label_name: str) -> None:
         self.label_name = label_name
         self.broken = False
+        self.closed = False
 
     def break_(self, pred: "Reg | NegPred | None" = None) -> None:
-        """Emit ``bra <label>_end``, taken when pred holds (or always)."""
+        """Emit ``bra <label>_end``, taken when pred holds (or always).
+
+        Raise RuntimeError when the loop's ``with`` block has exited: the
+        branch would target an end label that no longer exists.
+        """
+        if self.closed:
+            raise RuntimeError(
+                "loop block has already exited; break_() must be used "
+                "inside the `with ptx.loop(...)` block"
+            )
         _emit("bra", (), (LabelOperand(f"{self.label_name}_end"),), pred=pred)
         self.broken = True
 
@@ -848,7 +858,10 @@ def do_while(label_name: str | None = None, *, pred: "Reg | NegPred | None" = No
         label_name = ctx.fresh_label("do")
     handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
-    yield handle
+    try:
+        yield handle
+    finally:
+        handle.closed = True
     if pred is not None:
         _emit("bra", (), (LabelOperand(label_name),), pred=pred)
     else:
@@ -876,7 +889,10 @@ def while_do(label_name: str | None = None, *, pred: Reg) -> Generator[Loop, Non
     handle = Loop(label_name)
     _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=~pred)
     ctx.emit(Label(name=label_name))
-    yield handle
+    try:
+        yield handle
+    finally:
+        handle.closed = True
     _emit("bra", (), (LabelOperand(label_name),), pred=pred)
     ctx.emit(Label(name=f"{label_name}_end"))
 

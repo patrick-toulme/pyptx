@@ -459,6 +459,17 @@ class TestControlFlow:
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
             assert labels == ["L"]
 
+    def test_break_after_the_loop_exited_raises(self):
+        """break_() after the with block would branch to an end label
+        that no longer exists, so raise instead."""
+        with trace_scope():
+            done = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with ptx.loop("L") as tiles:
+                ptx.mov(b32, r[0], 1)
+            with pytest.raises(RuntimeError, match="already exited"):
+                tiles.break_(pred=done)
+
     def test_range(self):
         with trace_scope() as ctx:
             for k in ptx.range_(0, 256, 64):
