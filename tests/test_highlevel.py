@@ -273,6 +273,134 @@ class TestControlFlow:
             # @!p bra $else, mov 1, bra $end, $else:, mov 0, $end:
             assert len(ctx.statements) == 6
 
+    def test_nested_if_without_else_then_outer_else(self):
+        """Regression: an inner if_() without else_() must not steal the
+        outer else_(). It used to: the stale inner (else, endif) entry
+        stayed on ctx._if_stack, so the outer else_() popped it instead
+        and emitted the else body *after* the outer $endif: label —
+        executing unconditionally — plus a second definition of the
+        inner $endif: label (invalid PTX).
+        """
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            p1 = reg.scalar(pred)
+            p2 = reg.scalar(pred)
+            r = reg.array(b32, 4)
+            with ptx.if_(p1):
+                with ptx.if_(p2):
+                    ptx.mov(b32, r[0], 1)
+            with ptx.else_():
+                ptx.mov(b32, r[0], 2)
+            ptx.ret()
+
+        stmts = ctx.statements
+        labels = [s.name for s in stmts if isinstance(s, Label)]
+        assert len(labels) == len(set(labels)), f"duplicate labels: {labels}"
+        movs = [i for i, s in enumerate(stmts)
+                if getattr(s, "opcode", None) == "mov"]
+        assert len(movs) == 2
+
+        def label_idx(name: str) -> int:
+            return next(i for i, s in enumerate(stmts)
+                        if isinstance(s, Label) and s.name == name)
+
+        # then-branch mov before the outer $else: label; else-branch
+        # mov (2) between the outer $else: and $endif: labels — not
+        # after $endif:.
+        assert movs[0] < label_idx("$_else_0")
+        assert label_idx("$_else_0") < movs[1] < label_idx("$_endif_1")
+
+    def test_nested_if_else_inside_if_else(self):
+        """Control: inner if_()/else_() pair inside an outer if_/else_
+        keeps binding correctly (LIFO with the pruning in if_())."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            p1 = reg.scalar(pred)
+            p2 = reg.scalar(pred)
+            r = reg.array(b32, 4)
+            with ptx.if_(p1):
+                with ptx.if_(p2):
+                    ptx.mov(b32, r[0], 1)
+                with ptx.else_():
+                    ptx.mov(b32, r[0], 3)
+            with ptx.else_():
+                ptx.mov(b32, r[0], 2)
+            ptx.ret()
+
+        labels = [s.name for s in ctx.statements if isinstance(s, Label)]
+        assert len(labels) == len(set(labels))
+        movs = [i for i, s in enumerate(ctx.statements)
+                if getattr(s, "opcode", None) == "mov"]
+        assert len(movs) == 3
+
+        def label_idx(name: str) -> int:
+            return next(i for i, s in enumerate(ctx.statements)
+                        if isinstance(s, Label) and s.name == name)
+
+        # then-then mov, inner else mov, outer else mov — each inside
+        # its own branch's label span.
+        assert movs[0] < label_idx("$_else_2")
+        assert label_idx("$_else_2") < movs[1] < label_idx("$_endif_3")
+        assert label_idx("$_else_0") < movs[2] < label_idx("$_endif_1")
+
+    def test_else_after_intervening_statement_raises(self):
+        """else_() must immediately follow its if_() block; anything
+        emitted in between means mis-placed PTX, so raise instead of
+        silently emitting it."""
+        with trace_scope():
+            p = reg.scalar(pred)
+            r = reg.array(b32, 4)
+            with ptx.if_(p):
+                ptx.mov(b32, r[0], 1)
+            ptx.mov(b32, r[1], 7)
+            with pytest.raises(RuntimeError, match="immediately follow"):
+                with ptx.else_():
+                    ptx.mov(b32, r[2], 2)
+
+    def test_else_without_if_raises(self):
+        with trace_scope():
+            with pytest.raises(RuntimeError, match="must follow an if_"):
+                with ptx.else_():
+                    pass
+
+    def test_failed_else_leaves_trace_state_untouched(self):
+        """A failed else_() must not pop its if_()'s stack entry:
+        catching the error and continuing must not corrupt the state
+        the enclosing if_() blocks rely on (their exit-time pruning
+        would otherwise drain the live enclosing entry)."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            p0 = reg.scalar(pred)
+            p1 = reg.scalar(pred)
+            r = reg.array(b32, 4)
+            with ptx.if_(p0):
+                with ptx.if_(p1):
+                    # malformed: else_() inside the if_() body
+                    with pytest.raises(RuntimeError,
+                                       match="immediately follow"):
+                        with ptx.else_():
+                            pass
+                    assert len(ctx._if_stack) == 2  # nothing was popped
+            with ptx.else_():  # must bind to the outer if_(p0)
+                ptx.mov(b32, r[0], 2)
+            ptx.ret()
+
+        stmts = ctx.statements
+        labels = [s.name for s in stmts if isinstance(s, Label)]
+        assert len(labels) == len(set(labels))
+
+        def label_idx(name: str) -> int:
+            return next(i for i, s in enumerate(stmts)
+                        if isinstance(s, Label) and s.name == name)
+
+        movs = [i for i, s in enumerate(stmts)
+                if getattr(s, "opcode", None) == "mov"]
+        assert len(movs) == 1
+        assert label_idx("$_else_0") < movs[0] < label_idx("$_endif_1")
+
     def test_range(self):
         with trace_scope() as ctx:
             for k in ptx.range_(0, 256, 64):
