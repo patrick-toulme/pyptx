@@ -2,7 +2,7 @@
 
 import pytest
 
-from pyptx import kernel, reg, smem, ptx
+from pyptx import kernel, do_while, while_do, reg, smem, ptx
 from pyptx.types import bf16, f32, b32, u32, u64, s32, pred
 from pyptx.reg import Reg, NegPred, RegArray
 from pyptx.smem import SharedAlloc, MbarrierArray
@@ -310,7 +310,7 @@ class TestControlFlow:
             assert labels == ["$_loop_0", "$_loop_0_end"]
 
     def test_loop_without_a_name_takes_a_fresh_label(self):
-        """The synthesized form: $_loop_N on entry and $_loop_N_end for a break."""
+        """The synthesized form: $_do_N on entry and $_do_N_end for a break."""
         from pyptx.ir.nodes import Label
 
         with trace_scope() as ctx:
@@ -320,9 +320,9 @@ class TestControlFlow:
                 ptx.mov(b32, r[0], 1)
                 tiles.break_(pred=done)
             insts = [s for s in ctx.statements if hasattr(s, "opcode")]
-            assert insts[1].operands[0].name == "$_loop_0_end"
+            assert insts[1].operands[0].name == "$_do_0_end"
             labels = [s.name for s in ctx.statements if isinstance(s, Label)]
-            assert labels == ["$_loop_0", "$_loop_0_end"]
+            assert labels == ["$_do_0", "$_do_0_end"]
 
     def test_loop_without_break_keeps_its_ptx(self):
         """No break, no end label: the loop emits only its own label."""
@@ -351,6 +351,50 @@ class TestControlFlow:
 # ---------------------------------------------------------------------------
 # @kernel decorator
 # ---------------------------------------------------------------------------
+
+    def test_do_while_runs_its_body_before_the_check(self):
+        """The emitted shape: the label, the body, the predicated back-edge — the body leads."""
+        with trace_scope() as ctx:
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with do_while("dw", pred=more):
+                ptx.mov(b32, r[0], 1)
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["mov", "bra"]
+            assert insts[1].operands[0].name == "dw"
+            assert insts[1].modifiers == ()
+
+    def test_while_do_checks_before_its_body(self):
+        """The emitted shape: the entry guard, the label, the body, the back-edge, the end label."""
+        from pyptx.ir.nodes import Label
+
+        with trace_scope() as ctx:
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with while_do("wd", pred=more):
+                ptx.mov(b32, r[0], 1)
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["bra", "mov", "bra"]
+            assert insts[0].predicate.negated is True
+            assert insts[0].operands[0].name == "wd_end"
+            assert insts[2].operands[0].name == "wd"
+            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
+            assert labels == ["wd", "wd_end"]
+
+        # The guard renders: its target is a LabelOperand, not a bare Label node.
+        @kernel
+        def guard_renders():
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with while_do("wd", pred=more):
+                ptx.mov(b32, r[0], 1)
+
+        text = guard_renders.ptx()
+        guard = next(line for line in text.splitlines() if "bra wd_end;" in line)
+        assert guard.lstrip().startswith("@!")
+        assert "bra wd;" in text
+        assert "wd_end:" in text
+
 
 class TestKernel:
     def test_basic(self):

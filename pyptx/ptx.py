@@ -660,10 +660,15 @@ class Loop:
 def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """Emit a PTX loop: ``label: ... @pred bra label;``
 
+    With ``pred``, this is do_while() — the body runs before the predicate's
+    first check. Prefer do_while() by name; this form stays for the callers
+    that already use it. Without ``pred``, the loop is unconditional: the
+    body loops until a break_().
+
     The label is emitted on entry, and a conditional backward branch
     is emitted on exit. The body goes inside the ``with`` block. A label
     that names itself keeps that name; one that omits it takes a fresh
-    ``$_loop_N``.
+    ``$_do_N``.
 
     Usage::
 
@@ -689,9 +694,24 @@ def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) 
     ``tile_loop_end:`` label lands after the loop's back edge — the breaks
     and the fall-through meet there.
     """
+    with do_while(label_name, pred=pred) as handle:
+        yield handle
+
+
+@contextmanager
+def do_while(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
+    """
+    Emit a do-while: ``label: [body] @pred bra label;`` — the body runs before the predicate's first check, so a
+    caller whose condition is computed at the body's end (a worker's remaining rows, a GEMM's remaining steps)
+    states the loop this way. The label is emitted on entry and a conditional backward branch on exit; a caller
+    that omits ``pred`` takes an unconditional backward branch, and loops until a ``break_()``.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle — the exit
+    label lands after the loop's back edge, and only when a break ran.
+    """
     ctx = get_ctx()
     if label_name is None:
-        label_name = ctx.fresh_label("loop")
+        label_name = ctx.fresh_label("do")
     handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
     yield handle
@@ -701,6 +721,31 @@ def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) 
         _emit("bra", (".uni",), (LabelOperand(label_name),))
     if handle.broken:
         ctx.emit(Label(name=f"{label_name}_end"))
+
+
+@contextmanager
+def while_do(label_name: str | None = None, *, pred: Reg) -> Generator[Loop, None, None]:
+    """
+    Emit a true while: ``@!pred bra label_end; label: [body] @pred bra label; label_end:`` — the predicate is
+    checked before each pass, and a false one skips the body entirely. The predicate is a positive register; a
+    caller with an inverted condition computes it with setp first.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle. Unlike
+    do_while(), the ``<label>_end`` label is emitted unconditionally — the entry guard branches to it whether
+    or not a break ran.
+    """
+    if isinstance(pred, NegPred):
+        raise TypeError("while_do takes a positive predicate; compute the negation with setp")
+    ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("while")
+    handle = Loop(label_name)
+    _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=~pred)
+    ctx.emit(Label(name=label_name))
+    yield handle
+    _emit("bra", (), (LabelOperand(label_name),), pred=pred)
+    ctx.emit(Label(name=f"{label_name}_end"))
+
 
 
 class PipelineState:
