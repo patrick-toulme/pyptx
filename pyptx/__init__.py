@@ -17,7 +17,6 @@ Typical usage:
 
 ```python
 from pyptx import kernel, reg, smem, ptx, Tile, Layout
-from pyptx.ptx import do_while, while_do
 from pyptx.types import bf16, f32, u32
 
 @kernel(arch="sm_90a")
@@ -42,7 +41,6 @@ from pyptx.specs import Tile, Layout
 from pyptx import reg
 from pyptx import smem
 from pyptx import ptx
-from pyptx.ptx import do_while, while_do
 
 def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
     """Wrap forward + backward pyptx kernels for ``torch.autograd``.
@@ -55,6 +53,5 @@ def differentiable_kernel(forward_kernel, backward_kernel, **kwargs):
 
 __all__ = [
     "kernel", "reg", "smem", "ptx", "intrinsic",
-    "do_while", "while_do",
     "Tile", "Layout", "differentiable_kernel", "detect_arch",
 ]

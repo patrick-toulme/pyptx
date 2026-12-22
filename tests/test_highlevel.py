@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from pyptx import kernel, do_while, while_do, reg, smem, ptx
+from pyptx import kernel, reg, smem, ptx
 from pyptx.types import bf16, f32, b32, u32, u64, s32, pred
 from pyptx.reg import Reg, NegPred, RegArray
 from pyptx.smem import SharedAlloc, MbarrierArray
@@ -484,7 +484,7 @@ class TestControlFlow:
         with trace_scope() as ctx:
             more = reg.scalar(pred)
             r = reg.array(b32, 1)
-            with do_while("dw", pred=more):
+            with ptx.do_while("dw", pred=more):
                 ptx.mov(b32, r[0], 1)
             insts = [s for s in ctx.statements if hasattr(s, "opcode")]
             assert [s.opcode for s in insts] == ["mov", "bra"]
@@ -498,7 +498,7 @@ class TestControlFlow:
         with trace_scope() as ctx:
             more = reg.scalar(pred)
             r = reg.array(b32, 1)
-            with while_do("wd", pred=more):
+            with ptx.while_do("wd", pred=more):
                 ptx.mov(b32, r[0], 1)
             insts = [s for s in ctx.statements if hasattr(s, "opcode")]
             assert [s.opcode for s in insts] == ["bra", "mov", "bra"]
@@ -513,7 +513,7 @@ class TestControlFlow:
         def guard_renders():
             more = reg.scalar(pred)
             r = reg.array(b32, 1)
-            with while_do("wd", pred=more):
+            with ptx.while_do("wd", pred=more):
                 ptx.mov(b32, r[0], 1)
 
         text = guard_renders.ptx()
