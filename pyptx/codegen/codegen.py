@@ -66,6 +66,14 @@ _SPECIAL_REGS: dict[str, str] = {
     "%warpid": "ptx.special.warpid()",
     "%clock": "ptx.special.clock()",
     "%clock64": "ptx.special.clock64()",
+    "%globaltimer": "ptx.special.globaltimer()",
+    "%globaltimer_lo": "ptx.special.globaltimer_lo()",
+    "%globaltimer_hi": "ptx.special.globaltimer_hi()",
+    "%smid": "ptx.special.smid()",
+    "%nsmid": "ptx.special.nsmid()",
+    "%gridid": "ptx.special.gridid()",
+    "%dynamic_smem_size": "ptx.special.dynamic_smem_size()",
+    "%total_smem_size": "ptx.special.total_smem_size()",
 }
 
 # PTX special registers that don't need a wrapper — emitted via ptx.sreg()
@@ -76,7 +84,6 @@ _SREG_NAMES = frozenset({
     "%cluster_ctaid.x", "%cluster_ctaid.y", "%cluster_ctaid.z",
     "%cluster_nctaid.x", "%cluster_nctaid.y", "%cluster_nctaid.z",
     "%is_explicit_cluster",
-    "%smid", "%nsmid", "%gridid",
     "%lanemask_eq", "%lanemask_le", "%lanemask_lt", "%lanemask_ge", "%lanemask_gt",
     "%pm0", "%pm1", "%pm2", "%pm3",
     "%envreg0", "%envreg1", "%envreg2", "%envreg3", "%envreg4",
@@ -85,7 +92,6 @@ _SREG_NAMES = frozenset({
     "%envreg16", "%envreg17", "%envreg18", "%envreg19", "%envreg20",
     "%envreg21", "%envreg22", "%envreg23", "%envreg24", "%envreg25",
     "%envreg26", "%envreg27", "%envreg28", "%envreg29", "%envreg30", "%envreg31",
-    "%total_smem_size", "%dynamic_smem_size",
 })
 
 # Type name → pyptx.types import name
