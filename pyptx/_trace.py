@@ -38,6 +38,10 @@ class TraceContext:
         self._label_counter = 0
         self._reg_counter: dict[str, int] = {}  # prefix -> next id
         self._if_stack: list[tuple[str, str]] = []  # (else_lbl, end_lbl)
+        # Loop-entry guards to re-verify when enclosing loop bodies complete:
+        # (comparison setp position, guard statement position, comparison
+        # input registers, while_do label).
+        self._guard_obligations: list[tuple[int, int, set[str], str]] = []
         # Dynamic SMEM tracking: when total exceeds 48KB, kernel switches
         # to extern .shared mode with cuFuncSetAttribute at launch time.
         self.dyn_smem_offset: int = 0  # running byte offset

@@ -522,6 +522,473 @@ class TestControlFlow:
         assert "bra wd;" in text
         assert "wd_end:" in text
 
+    # -- conditions that re-check themselves --------------------------------
+
+    def test_while_do_rechecks_a_comparison_at_the_back_edge(self):
+        """A comparison condition is re-emitted before the back edge.
+
+        The original bug: the setp landed once, before the loop, and the
+        back edge re-tested that frozen register — a loop, once entered,
+        that never exited.
+        """
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.while_do("wd", pred=(i[0] < n[0])):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "add", "setp", "bra"]
+            # the entry guard tests the evaluation at the call site
+            assert insts[1].predicate.register == insts[0].operands[0].name
+            assert insts[1].predicate.negated is True
+            assert insts[1].operands[0].name == "wd_end"
+            # the back edge tests a fresh evaluation, written after the body
+            assert insts[4].predicate.register == insts[3].operands[0].name
+            assert insts[4].predicate.negated is False
+            assert insts[4].operands[0].name == "wd"
+            # ...which is not the register the guard tests
+            assert insts[0].operands[0].name != insts[3].operands[0].name
+
+    def test_while_do_rechecks_a_negated_comparison(self):
+        """~(i < n) loops while the comparison is false: guard tests p, back edge !p, both re-evaluated."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.while_do("wd", pred=~(i[0] < n[0])):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "add", "setp", "bra"]
+            # guard: @p0 bra wd_end — branch away when the comparison holds
+            assert insts[1].predicate.register == insts[0].operands[0].name
+            assert insts[1].predicate.negated is False
+            assert insts[1].operands[0].name == "wd_end"
+            # back edge: @!p1 bra wd, on the re-evaluated comparison
+            assert insts[4].predicate.register == insts[3].operands[0].name
+            assert insts[4].predicate.negated is True
+            assert insts[4].operands[0].name == "wd"
+
+    def test_stored_comparison_is_still_rechecked(self):
+        """Storing the comparison in a variable does not freeze a loop condition: the object remembers."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with ptx.while_do("wd", pred=cond):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "add", "setp", "bra"]
+            assert insts[4].predicate.register == insts[3].operands[0].name
+
+    def test_while_do_accepts_comparison_with_untouched_inputs(self):
+        """A comparison evaluated a few statements early is fine when nothing rewrites its inputs."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            ptx.mov(b32, j[0], 0)          # unrelated emission between comparison and loop
+            with ptx.while_do("wd", pred=cond):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "mov", "bra", "add", "setp", "bra"]
+            # the entry guard tests the original evaluation ...
+            assert insts[2].predicate.register == insts[0].operands[0].name
+            # ... and the back edge still re-evaluates
+            assert insts[5].predicate.register == insts[4].operands[0].name
+
+    def test_while_do_rejects_comparison_with_rewritten_input(self):
+        """An input rewritten between the comparison and the loop would make the entry guard stale."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            i[0] += 1
+            with pytest.raises(RuntimeError, match="stale values") as excinfo:
+                with ptx.while_do("wd", pred=cond):
+                    i[0] += 1
+            # the message names the offending register and the remedy
+            assert cond._left.name in str(excinfo.value)
+            assert "State the comparison in the while_do" in str(excinfo.value)
+            # the refused while_do emitted nothing
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "add"]
+
+    def test_while_do_rejects_second_loop_reusing_comparison(self):
+        """The second loop's guard would test values frozen before the first loop ran."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with ptx.while_do("a", pred=cond):
+                i[0] += 1
+            with pytest.raises(RuntimeError, match="stale values"):
+                with ptx.while_do("b", pred=cond):
+                    i[0] += 1
+
+    def test_while_do_rejects_stale_negated_comparison(self):
+        """~(i < n) goes through the same staleness check, on the unwrapped comparison."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            cond = ~(i[0] < n[0])
+            i[0] += 1
+            with pytest.raises(RuntimeError, match="stale values"):
+                with ptx.while_do("wd", pred=cond):
+                    i[0] += 1
+
+    def test_while_do_rejects_nested_guard_staled_by_enclosing_body(self):
+        """A comparison stored across an enclosing loop whose body rewrites its inputs.
+
+        The write is traced after the nested loop, so the entry-time scan
+        cannot see it; the enclosing loop's exit check catches it.
+        """
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with pytest.raises(RuntimeError, match="stale values") as excinfo:
+                with ptx.while_do("outer", pred=(j[0] < k[0])):
+                    with ptx.while_do("inner", pred=cond):
+                        i[0] += 1
+                    i[0] += 1              # traced after inner — invisible to the entry scan
+            # the error names the nested guard, the register, and the enclosing loop
+            assert "'inner'" in str(excinfo.value)
+            assert "'outer'" in str(excinfo.value)
+            assert cond._left.name in str(excinfo.value)
+            # the outer loop's epilogue was never emitted
+            assert not [s for s in ctx.statements
+                        if hasattr(s, "opcode") and s.opcode == "bra"
+                        and s.operands[0].name == "outer"]
+
+    def test_while_do_rejects_write_inside_the_nested_body(self):
+        """Writes inside the nested body also staleness the guard on later passes."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with pytest.raises(RuntimeError, match="stale values"):
+                with ptx.while_do("outer", pred=(j[0] < k[0])):
+                    with ptx.while_do("inner", pred=cond):
+                        i[0] += 1
+
+    def test_while_do_nested_with_untouched_inputs_compiles(self):
+        """Nested loops whose bodies never rewrite the comparison's inputs are fine."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            cond = j[0] < k[0]             # inputs j, k — no body touches them
+            with ptx.while_do("outer", pred=(i[0] < n[0])):
+                with ptx.while_do("inner", pred=cond):
+                    i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == [
+                "setp", "setp", "bra", "bra", "add", "setp", "bra", "setp", "bra",
+            ]
+            # the inner guard tests the stored evaluation; both back edges re-evaluate
+            assert insts[3].predicate.register == insts[0].operands[0].name
+            assert insts[6].predicate.register == insts[5].operands[0].name
+            assert insts[8].predicate.register == insts[7].operands[0].name
+
+    def test_do_while_rejects_nested_guard_staled_by_enclosing_body(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with pytest.raises(RuntimeError, match="stale values"):
+                with ptx.do_while("outer", pred=(j[0] < k[0])):
+                    with ptx.while_do("inner", pred=cond):
+                        i[0] += 1
+
+    def test_range_rejects_nested_guard_staled_by_loop_body(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with pytest.raises(RuntimeError, match="stale values"):
+                for _step in ptx.range_(0, 4):
+                    with ptx.while_do("inner", pred=cond):
+                        i[0] += 1
+
+    def test_later_loop_writing_inputs_is_not_rejected(self):
+        """A non-enclosing loop that rewrites the inputs must not trip the registry."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            cond = i[0] < n[0]
+            with ptx.while_do("wd", pred=cond):
+                i[0] += 1
+            # a later, non-enclosing loop also writes i — the guard never re-executes there
+            with ptx.do_while("later", pred=(j[0] < k[0])):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == [
+                "setp", "bra", "add", "setp", "bra", "setp", "add", "setp", "bra",
+            ]
+
+    def test_while_do_nested_inline_conditions_compile(self):
+        """The canonical nested loops: both conditions stated inline.
+
+        The inner comparison's setp lives inside the outer body, so it
+        re-executes every outer pass and the inner guard stays fresh even
+        though the inner body rewrites its input.
+        """
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            with ptx.while_do("outer", pred=(j[0] < k[0])):
+                with ptx.while_do("inner", pred=(i[0] < n[0])):
+                    i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == [
+                "setp", "bra", "setp", "bra", "add", "setp", "bra", "setp", "bra",
+            ]
+            # the inner guard tests the setp emitted inside the outer body ...
+            assert insts[3].predicate.register == insts[2].operands[0].name
+            # ... and both back edges re-evaluate
+            assert insts[6].predicate.register == insts[5].operands[0].name
+            assert insts[8].predicate.register == insts[7].operands[0].name
+
+    def test_do_while_enclosing_inline_inner_condition_compiles(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            j = reg.array(b32, 1)
+            k = reg.array(b32, 1)
+            with ptx.do_while("outer", pred=(j[0] < k[0])):
+                with ptx.while_do("inner", pred=(i[0] < n[0])):
+                    i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == [
+                "setp", "setp", "bra", "add", "setp", "bra", "setp", "bra",
+            ]
+            assert insts[2].predicate.register == insts[1].operands[0].name
+            assert insts[5].predicate.register == insts[4].operands[0].name
+            assert insts[7].predicate.register == insts[6].operands[0].name
+
+    def test_range_enclosing_inline_inner_condition_compiles(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            for _step in ptx.range_(0, 4):
+                with ptx.while_do("inner", pred=(i[0] < n[0])):
+                    i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == [
+                "mov", "setp", "bra", "setp", "bra", "add", "setp", "bra", "add", "bra",
+            ]
+            # the inner guard tests the setp emitted inside the range body
+            assert insts[4].predicate.register == insts[3].operands[0].name
+            assert insts[7].predicate.register == insts[6].operands[0].name
+
+    def test_do_while_rechecks_a_comparison_at_the_back_edge(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.do_while("dw", pred=(i[0] < n[0])):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "add", "setp", "bra"]
+            # the back edge tests the re-evaluated comparison, not the pre-loop one
+            assert insts[3].predicate.register == insts[2].operands[0].name
+            assert insts[3].predicate.negated is False
+            assert insts[3].operands[0].name == "dw"
+            assert insts[0].operands[0].name != insts[2].operands[0].name
+
+    def test_loop_rechecks_a_comparison_at_the_back_edge(self):
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.loop("lp", pred=(i[0] < n[0])):
+                i[0] += 1
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "add", "setp", "bra"]
+            assert insts[3].predicate.register == insts[2].operands[0].name
+            assert insts[3].operands[0].name == "lp"
+
+    def test_while_do_bare_reg_pred_emits_no_setp(self):
+        """A bare register is a value, not a check: the loop tests it as-is and emits no setp."""
+        with trace_scope() as ctx:
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with ptx.while_do("wd", pred=more):
+                ptx.mov(b32, r[0], 1)
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["bra", "mov", "bra"]
+            assert insts[0].predicate.register == more.name
+            assert insts[0].predicate.negated is True
+            assert insts[2].predicate.register == more.name
+            assert insts[2].predicate.negated is False
+
+    def test_while_do_accepts_negated_pred(self):
+        """pred=~p loops while p is false: the guard tests p, the back edge !p."""
+        with trace_scope() as ctx:
+            more = reg.scalar(pred)
+            r = reg.array(b32, 1)
+            with ptx.while_do("wd", pred=~more):
+                ptx.mov(b32, r[0], 1)
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["bra", "mov", "bra"]
+            assert insts[0].predicate.register == more.name
+            assert insts[0].predicate.negated is False
+            assert insts[0].operands[0].name == "wd_end"
+            assert insts[2].predicate.register == more.name
+            assert insts[2].predicate.negated is True
+            assert insts[2].operands[0].name == "wd"
+
+    def test_while_do_rejects_non_predicate_pred(self):
+        with pytest.raises(TypeError, match="while_do pred must be"):
+            with ptx.while_do("wd", pred=42):  # type: ignore[arg-type]
+                pass
+
+    def test_do_while_rejects_non_predicate_pred(self):
+        with pytest.raises(TypeError, match="do_while pred must be"):
+            with ptx.do_while("dw", pred=42):  # type: ignore[arg-type]
+                pass
+
+    def test_comparison_repr_shows_the_comparison(self):
+        with trace_scope():
+            r = reg.array(u32, 5)
+            assert repr(r[0] < r[1]) == "PredExpr(%p0: %r0 lt %r1)"
+            assert repr(r[1] < 32) == "PredExpr(%p1: %r1 lt 32)"
+
+    def test_while_do_with_comparison_and_break(self):
+        """break_ composes with a re-checked condition: guard, break's branch, re-checked back edge."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            done = reg.scalar(pred)
+            with ptx.while_do("wd", pred=(i[0] < n[0])) as wd:
+                wd.break_(pred=done)
+                i[0] += 1
+            from pyptx.ir.nodes import Label
+
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "bra", "add", "setp", "bra"]
+            assert insts[2].operands[0].name == "wd_end"
+            assert insts[2].predicate.register == done.name
+            assert insts[5].predicate.register == insts[4].operands[0].name
+            labels = [s.name for s in ctx.statements if isinstance(s, Label)]
+            assert labels == ["wd", "wd_end"]
+
+    def test_while_do_comparison_renders(self):
+        @kernel
+        def renders():
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.while_do("wd", pred=(i[0] < n[0])):
+                i[0] += 1
+
+        text = renders.ptx()
+        assert text.count("setp.lt.u32") == 2
+        guard = next(line for line in text.splitlines() if "bra wd_end;" in line)
+        back = next(line for line in text.splitlines() if "bra wd;" in line)
+        assert guard.lstrip().startswith("@!%p0")
+        assert back.lstrip().startswith("@%p1")
+        assert "wd_end:" in text
+
+    def test_break_with_comparison_checks_at_the_break_site(self):
+        """break_(pred=i < n) emits its setp immediately before the branch — break checks once, where written."""
+        with trace_scope() as ctx:
+            i = reg.array(b32, 1)
+            n = reg.array(b32, 1)
+            with ptx.do_while("dw") as dw:
+                dw.break_(pred=(i[0] < n[0]))
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "bra"]
+            assert insts[1].predicate.register == insts[0].operands[0].name
+            assert insts[1].operands[0].name == "dw_end"
+            # the loop's own back edge stays unconditional (bra.uni)
+            assert insts[2].predicate is None
+            assert insts[2].modifiers == (".uni",)
+
+    def test_if_with_comparison_emits_one_check(self):
+        """if_ checks once, where written: one setp, one branch, no re-emission."""
+        with trace_scope() as ctx:
+            r = reg.array(b32, 1)
+            with ptx.if_(r[0] < 32):
+                ptx.ret()
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "bra", "ret", "bra"]
+            assert insts[1].predicate.register == insts[0].operands[0].name
+            assert insts[1].predicate.negated is True
+
+    def test_recheck_replays_the_same_comparison(self):
+        from pyptx.reg import PredExpr
+
+        with trace_scope() as ctx:
+            r = reg.array(u32, 5)
+            p = r[0] < r[1]
+            q = p.recheck()
+            assert isinstance(p, PredExpr)
+            assert isinstance(q, Reg)  # still usable anywhere a Reg goes
+            assert q is not p
+            assert q.name != p.name
+            assert q.dtype == pred
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "setp"]
+            first, second = insts
+            # same comparison, fresh destination
+            assert first.modifiers == second.modifiers
+            assert first.operands[1].name == second.operands[1].name
+            assert first.operands[2].name == second.operands[2].name
+            assert second.operands[0].name == q.name
+
+    def test_recheck_replays_immediates(self):
+        with trace_scope() as ctx:
+            r = reg.array(u32, 5)
+            p = r[0] < 32
+            q = p.recheck()
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp", "setp"]
+            assert insts[0].operands[2] == insts[1].operands[2]
+            assert insts[1].operands[0].name == q.name
+
+    def test_recheck_restages_special_registers(self):
+        with trace_scope() as ctx:
+            tid = ptx.special.tid.x()
+            p = tid < 32
+            q = p.recheck()
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            # each evaluation stages %tid.x through its own mov before the setp
+            assert [s.opcode for s in insts] == ["mov", "setp", "mov", "setp"]
+            assert insts[1].operands[1].name == insts[0].operands[0].name
+            assert insts[3].operands[1].name == insts[2].operands[0].name
+            assert q.name != p.name
+
+    def test_comparison_ops_all_recheck(self):
+        from pyptx.reg import PredExpr
+
+        with trace_scope() as ctx:
+            r = reg.array(u32, 5)
+            for op, result in (
+                ("lt", r[0] < r[1]),
+                ("le", r[0] <= r[1]),
+                ("gt", r[0] > r[1]),
+                ("ge", r[0] >= r[1]),
+                ("eq", r[0] == r[1]),
+                ("ne", r[0] != r[1]),
+            ):
+                assert isinstance(result, PredExpr)
+                again = result.recheck()
+                assert isinstance(again, Reg)
+                assert again.name != result.name
+            insts = [s for s in ctx.statements if hasattr(s, "opcode")]
+            assert [s.opcode for s in insts] == ["setp"] * 12
+            # the tuple builds all six comparisons first, then the body rechecks each
+            assert [s.modifiers[0] for s in insts] == [f".{op}" for op in ("lt", "le", "gt", "ge", "eq", "ne")] * 2
+
 
 # ---------------------------------------------------------------------------
 # @kernel decorator
