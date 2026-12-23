@@ -246,6 +246,42 @@ class NegPred:
         self.reg = reg
 
 
+class PredExpr(Reg):
+    """The result of a comparison: a predicate register that remembers how it was computed.
+
+    ``i < n`` emits ``setp.lt`` and returns a PredExpr wrapping the fresh
+    ``%pN`` — usable anywhere a Reg goes. Unlike a plain Reg, it can re-run
+    its comparison: ``p.recheck()`` emits the same setp again, into a new
+    register, and returns it. The loop helpers (ptx.while_do, ptx.do_while)
+    call this at every check they emit, so a condition stated as a
+    comparison is re-evaluated each pass instead of testing a value frozen
+    before the loop.
+    """
+
+    __slots__ = ("_cmp_op", "_left", "_right")
+
+    def __init__(self, name: str, dtype: PtxType, cmp_op: str, left: "Reg", right: Any) -> None:
+        super().__init__(name, dtype)
+        self._cmp_op = cmp_op
+        self._left = left
+        self._right = right
+
+    def __repr__(self) -> str:
+        right = self._right.name if isinstance(self._right, Reg) else repr(self._right)
+        return f"PredExpr({self.name}: {self._left.name} {self._cmp_op} {right})"
+
+    def input_registers(self) -> "set[str]":
+        """Names of the registers whose values this comparison reads."""
+        names = {self._left.name}
+        if isinstance(self._right, Reg):
+            names.add(self._right.name)
+        return names
+
+    def recheck(self) -> "PredExpr":
+        """Emit this comparison again — same operands, fresh register — and return it."""
+        return _emit_setp(self._cmp_op, self._left, self._right)
+
+
 class RegArray:
     """Array of registers from .reg .type %name<count>.
 
@@ -1114,7 +1150,7 @@ def _widen_to_64(ctx, val: Any) -> RegisterOperand | ImmediateOperand:
 
 # -- Internal: emit setp from comparison operators --------------------------
 
-def _emit_setp(cmp_op: str, left: Reg, right: Any) -> Reg:
+def _emit_setp(cmp_op: str, left: Reg, right: Any) -> "PredExpr":
     """Emit setp.{cmp}.{type} %pN, left, right; and return the pred Reg.
 
     ptxas rejects special registers (``%tid.x``, ``%ctaid.y``, ...) as
@@ -1147,7 +1183,7 @@ def _emit_setp(cmp_op: str, left: Reg, right: Any) -> Reg:
     # Ensure pred decl exists (we track this lazily)
     _ensure_pred_decl(ctx, p_idx + 1)
 
-    result = Reg(p_name, pred_type)
+    result = PredExpr(p_name, pred_type, cmp_op, left, right)
 
     right_op = _to_reg_operand(right)
 

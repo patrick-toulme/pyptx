@@ -35,7 +35,7 @@ from pyptx.ir.nodes import (
     RegisterOperand,
     VectorOperand,
 )
-from pyptx.reg import NegPred, PipeRef, Reg, RegArray
+from pyptx.reg import NegPred, PipeRef, PredExpr, Reg, RegArray
 from pyptx.smem import MbarrierRef, SharedAlloc, SharedSlice
 from pyptx.types import (
     PtxType,
@@ -652,6 +652,9 @@ warp = _Warp()
 def if_(pred_reg: Reg | NegPred) -> Generator[None, None, None]:
     """Conditional block. Emits one branch instruction.
 
+    A comparison argument (``if_(i < n)``) emits its setp immediately
+    before the branch — the check happens once, where you wrote it.
+
     Usage:
         with ptx.if_(is_producer):
             ...   # body executes only if pred is true
@@ -772,12 +775,128 @@ def scope() -> Generator[None, None, None]:
         ctx.emit(RawLine(text="}"))
 
 
+class Loop:
+    """The handle of a ``ptx.loop``: ``break_()`` leaves it from the middle.
+
+    A break emits ``bra <label>_end`` at its site, and the ``<label>_end:``
+    label is emitted after the loop's back edge, and only when a break ran —
+    so a loop that never breaks keeps the PTX it always emitted.
+    """
+
+    def __init__(self, label_name: str) -> None:
+        self.label_name = label_name
+        self.broken = False
+        self.closed = False
+
+    def break_(self, pred: "Reg | NegPred | None" = None) -> None:
+        """Emit ``bra <label>_end``, taken when pred holds (or always).
+
+        A comparison passed here (``break_(pred=i < n)``) emits its setp at
+        the break site — break checks once, exactly where you wrote it.
+
+        Raise RuntimeError when the loop's ``with`` block has exited: the
+        branch would target an end label that no longer exists.
+        """
+        if self.closed:
+            raise RuntimeError(
+                "loop block has already exited; break_() must be used "
+                "inside the `with ptx.loop(...)` block"
+            )
+        _emit("bra", (), (LabelOperand(f"{self.label_name}_end"),), pred=pred)
+        self.broken = True
+
+
+def _recheck_pred(pred: "Reg | NegPred") -> "Reg | NegPred":
+    """Re-evaluate a loop condition at a check point.
+
+    A comparison (PredExpr) re-emits its setp into a fresh register and
+    returns it, so the check sees the body's updates; a bare Reg is a
+    value, returned unchanged and tested as-is. A NegPred is re-evaluated
+    through its inner register and re-negated.
+    """
+    if isinstance(pred, NegPred):
+        return ~_recheck_pred(pred.reg)
+    if isinstance(pred, PredExpr):
+        return pred.recheck()
+    return pred
+
+
+def _last_def_position(ctx: Any, cond: PredExpr) -> int | None:
+    """Statement index of the most recent write to the comparison's register.
+
+    An instruction's first register operand is its destination — the
+    convention every typed helper follows. ``ptx.raw()`` lines are not
+    instructions, so writes made through the escape hatch are invisible
+    to this scan.
+    """
+    last_def = None
+    for idx, stmt in enumerate(ctx.statements):
+        if (isinstance(stmt, Instruction) and stmt.operands
+                and getattr(stmt.operands[0], "name", None) == cond.name):
+            last_def = idx
+    return last_def
+
+
+def _stale_entry_reason(ctx: Any, cond: PredExpr, last_def: int | None) -> str | None:
+    """Why while_do's entry guard would test stale values, or None when fresh.
+
+    The guard tests the register the comparison's setp wrote, and a setp does
+    not re-run. If anything after that setp rewrites a register the comparison
+    reads, the guard would compare values frozen at the comparison's position.
+    """
+    if last_def is None:
+        return "its comparison was evaluated in another kernel trace"
+    for stmt in ctx.statements[last_def + 1:]:
+        if isinstance(stmt, Instruction) and stmt.operands:
+            written = getattr(stmt.operands[0], "name", None)
+            if written is not None and written in cond.input_registers():
+                return f"{written} is rewritten after the comparison was evaluated"
+    return None
+
+
+def _check_guard_obligations(ctx: Any, body_start: int, loop_label: str) -> None:
+    """Reject a loop body that rewrites the inputs of a comparison guarding a nested loop.
+
+    A ``while_do`` entry guard nested inside this body re-executes on every
+    pass. When the nested comparison's setp also lives inside this body, it
+    re-executes every pass too and the guard stays fresh — such obligations
+    are skipped. When the setp lives before this body, a write here — at any
+    position — would leave the guard comparing values frozen before the first
+    pass. Obligations whose guard lies outside this body are skipped, so a
+    later, non-enclosing loop can never trip this check. ``ptx.raw()``
+    lines are not instructions and are not scanned.
+    """
+    end = len(ctx.statements)
+    for setp_pos, guard_pos, inputs, label in ctx._guard_obligations:
+        if guard_pos < body_start or setp_pos >= body_start:
+            continue
+        for stmt in ctx.statements[body_start:end]:
+            if isinstance(stmt, Instruction) and stmt.operands:
+                written = getattr(stmt.operands[0], "name", None)
+                if written is not None and written in inputs:
+                    raise RuntimeError(
+                        f"while_do({label!r}): its entry guard is re-executed inside loop "
+                        f"{loop_label!r}, whose body rewrites {written} — the guard would "
+                        f"read stale values on later passes. State the comparison in the "
+                        f"nested while_do(...) call."
+                    )
+
+
 @contextmanager
-def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[None, None, None]:
+def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """Emit a PTX loop: ``label: ... @pred bra label;``
 
+    With ``pred``, this is do_while() — the body runs before the predicate's
+    first check. Prefer do_while() by name; this form stays for the callers
+    that already use it. As in do_while(), a comparison pred (``i < n``) is
+    re-evaluated at the back edge; a bare register is tested as-is. Without
+    ``pred``, the loop is unconditional: the
+    body loops until a break_().
+
     The label is emitted on entry, and a conditional backward branch
-    is emitted on exit. The body goes inside the ``with`` block.
+    is emitted on exit. The body goes inside the ``with`` block. A label
+    that names itself keeps that name; one that omits it takes a fresh
+    ``$_do_N``.
 
     Usage::
 
@@ -790,14 +909,137 @@ def loop(label_name: str, *, pred: "Reg | NegPred | None" = None) -> Generator[N
         with ptx.loop("tile_loop"):
             # ... body ...
             # emits: bra.uni tile_loop;
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves
+    the loop from its middle::
+
+        with ptx.loop("tile_loop") as tiles:
+            take()
+            tiles.break_(pred=done)
+            run(taken)
+
+    A break emits ``bra tile_loop_end`` at its site, and the
+    ``tile_loop_end:`` label lands after the loop's back edge — the breaks
+    and the fall-through meet there.
     """
+    with do_while(label_name, pred=pred) as handle:
+        yield handle
+
+
+@contextmanager
+def do_while(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
+    """
+    Emit a do-while: ``label: [body] @pred bra label;`` — the body runs before the predicate's first check.
+    The label is emitted on entry and a conditional backward branch on exit; a caller
+    that omits ``pred`` takes an unconditional backward branch, and loops until a ``break_()``.
+
+    The condition is re-evaluated at the back edge: a comparison (``pred=(i < n)``) re-emits its setp right
+    before the branch, so every pass sees the body's updates — the setp emitted where the comparison appears
+    lands before the label and is never read (do-while's first check is after the body). A bare predicate
+    register is tested as-is: pass one (from ``reg.scalar(pred)`` or ``ptx.setp``) only when the body keeps it
+    up to date.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle — the exit
+    label lands after the loop's back edge, and only when a break ran.
+    """
+    if pred is not None and not isinstance(pred, (Reg, NegPred)):
+        raise TypeError(
+            "do_while pred must be a Reg, a NegPred (~p), or a comparison "
+            f"such as (i < n); got {type(pred).__name__}"
+        )
     ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("do")
+    handle = Loop(label_name)
     ctx.emit(Label(name=label_name))
-    yield
+    body_start = len(ctx.statements)
+    try:
+        yield handle
+    finally:
+        handle.closed = True
+    _check_guard_obligations(ctx, body_start, label_name)
     if pred is not None:
-        _emit("bra", (), (LabelOperand(label_name),), pred=pred)
+        _emit("bra", (), (LabelOperand(label_name),), pred=_recheck_pred(pred))
     else:
         _emit("bra", (".uni",), (LabelOperand(label_name),))
+    if handle.broken:
+        ctx.emit(Label(name=f"{label_name}_end"))
+
+
+@contextmanager
+def while_do(label_name: str | None = None, *, pred: "Reg | NegPred") -> Generator[Loop, None, None]:
+    """
+    Emit a true while: ``[guard] label: [body] [back-edge] label_end:`` — the condition is checked before each
+    pass, and a false one skips the body entirely.
+
+    ``pred`` takes three shapes:
+
+    * a comparison — ``pred=(i < n)`` — re-evaluated at every check the loop makes: the entry guard tests the
+      setp emitted where the comparison appears, and the back edge re-emits it right before branching, so each
+      pass sees the body's updates. A while loop thus emits one setp per check. The comparison must be
+      evaluated with its inputs still current: one whose inputs are rewritten between its evaluation and the
+      loop is rejected at trace time — state it in the call instead.
+    * a bare predicate register — tested as-is at every check. A register is a value, not a check: pass one
+      (from ``reg.scalar(pred)`` or ``ptx.setp``) only when the body keeps it up to date.
+    * a NegPred — ``pred=~p`` loops while ``p`` is false; the guard and the back edge swap their negations.
+
+    The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle. Unlike
+    do_while(), the ``<label>_end`` label is emitted unconditionally — the entry guard branches to it whether
+    or not a break ran.
+    """
+    if not isinstance(pred, (Reg, NegPred)):
+        raise TypeError(
+            "while_do pred must be a Reg, a NegPred (~p), or a comparison "
+            f"such as (i < n); got {type(pred).__name__}"
+        )
+    ctx = get_ctx()
+    if label_name is None:
+        label_name = ctx.fresh_label("while")
+    cond = pred.reg if isinstance(pred, NegPred) else pred
+    if isinstance(cond, PredExpr):
+        # The entry guard tests the comparison's own evaluation, and the setp
+        # does not re-run. If an input register is rewritten between the
+        # comparison and the guard, the guard would compare values frozen at
+        # the comparison's position — refuse; stating the comparison in the
+        # call evaluates it immediately above the guard.
+        last_def = _last_def_position(ctx, cond)
+        reason = _stale_entry_reason(ctx, cond, last_def)
+        if reason is not None:
+            raise RuntimeError(
+                f"while_do({label_name!r}): the entry guard would read stale "
+                f"values — {reason}. State the comparison in the "
+                f"while_do(...) call."
+            )
+        # The guard also re-executes on every pass of any enclosing loop;
+        # remember where the comparison's setp lives and what it reads so
+        # each enclosing body is verified at its own exit
+        # (_check_guard_obligations). A setp inside an enclosing body
+        # re-executes every pass and keeps the guard fresh; one before the
+        # body does not.
+        ctx._guard_obligations.append(
+            (last_def, len(ctx.statements), cond.input_registers(), label_name)
+        )
+    handle = Loop(label_name)
+    # Entry guard: taken when the loop condition is false. A NegPred
+    # condition double-negates to the plain register. The setp behind a
+    # comparison was emitted where the comparison appears — immediately
+    # above this guard — so it is the entry check and needs no re-emission.
+    guard: "Reg | NegPred" = cond if isinstance(pred, NegPred) else ~cond
+    _emit("bra", (), (LabelOperand(f"{label_name}_end"),), pred=guard)
+    ctx.emit(Label(name=label_name))
+    body_start = len(ctx.statements)
+    try:
+        yield handle
+    finally:
+        handle.closed = True
+    _check_guard_obligations(ctx, body_start, label_name)
+    # The back edge is the one check point the caller did not write at, so
+    # a comparison condition is re-emitted here (a bare Reg is tested as-is).
+    back = _recheck_pred(pred)
+    back = ~back.reg if isinstance(back, NegPred) else back
+    _emit("bra", (), (LabelOperand(label_name),), pred=back)
+    ctx.emit(Label(name=f"{label_name}_end"))
+
 
 
 class PipelineState:
@@ -963,8 +1205,10 @@ def range_(start, stop: int, step: int = 1) -> Generator[Reg, None, None]:
     ))
 
     k = Reg(loop_var, s32)
+    body_start = len(ctx.statements)
     yield k
 
+    _check_guard_obligations(ctx, body_start, loop_lbl)
     # add.s32 %rN, %rN, step
     ctx.emit(Instruction(
         opcode="add", modifiers=(".s32",),
