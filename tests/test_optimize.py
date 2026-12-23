@@ -33,6 +33,7 @@ from pyptx.ir.analysis import (
     compute_liveness,
     instr_def_uses,
     is_special_reg,
+    is_volatile_sreg,
     liveness_at_instructions,
 )
 
@@ -568,6 +569,160 @@ class TestOptimizeBody:
         out = optimize_body(list(body), level=1)
         assert verify_body(out) == []
         assert len(_find(out, "add")) == 1  # duplicate folded
+
+
+# ---------------------------------------------------------------------------
+# Volatile special registers (%clock, %globaltimer, %pm*).
+#
+# A read of one of these is a timestamp / counter sample: it yields a new
+# value on every read, so GVN must not merge two reads, LICM must not hoist
+# a read out of a loop, DCE must not drop a read whose result is stored,
+# and the scheduler must keep it in order with the memory operations around
+# it. Stable identity registers (%smid, %tid, ...) are treated as values:
+# duplicate reads fold to one.
+# ---------------------------------------------------------------------------
+
+def _sreg_reads(out, name):
+    """Indices of `mov dst, name` instructions (the sreg reads)."""
+    return [i for i, s in enumerate(out)
+            if isinstance(s, Instruction) and s.opcode == "mov"
+            and len(s.operands) > 1
+            and getattr(s.operands[1], "name", None) == name]
+
+
+def _opcode_indices(out, opcode):
+    return [i for i, s in enumerate(out)
+            if isinstance(s, Instruction) and s.opcode == opcode]
+
+
+def _two_globaltimer_reads_body():
+    return [
+        RegDecl(type=".u64", name="%rd0", count=None),
+        RegDecl(type=".u64", name="%rd1", count=None),
+        RegDecl(type=".u64", name="%addr", count=None),
+        ins("mov", [".u64"], R("%rd0"), R("%globaltimer")),
+        ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=0), R("%rd0")),
+        ins("mov", [".u64"], R("%rd1"), R("%globaltimer")),
+        ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=8), R("%rd1")),
+        ins("ret", []),
+    ]
+
+
+def _loop_read_body(sreg, ty):
+    """Read `sreg` before AND inside a loop; both results stored."""
+    return [
+        RegDecl(type=ty, name="%rd0", count=None),
+        RegDecl(type=ty, name="%rd1", count=None),
+        RegDecl(type=".u64", name="%addr", count=None),
+        RegDecl(type=".u32", name="%cnt", count=None),
+        RegDecl(type=".pred", name="%p0", count=None),
+        ins("mov", [ty], R("%rd0"), R(sreg)),
+        ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=0), R("%rd0")),
+        ins("mov", [".u32"], R("%cnt"), I(0)),
+        Label(name="loop"),
+        ins("mov", [ty], R("%rd1"), R(sreg)),
+        ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=8), R("%rd1")),
+        ins("add", [".u32"], R("%cnt"), R("%cnt"), I(1)),
+        ins("setp", [".lt", ".u32"], R("%p0"), R("%cnt"), I(128)),
+        ins("bra", [], LabelOperand("loop"), predicate=Predicate(register="%p0")),
+        ins("ret", []),
+    ]
+
+
+class TestVolatileSregClassification:
+    def test_accessors_are_never_allocated(self):
+        for n in ("%globaltimer", "%globaltimer_lo", "%globaltimer_hi",
+                  "%clock64", "%smid", "%nsmid", "%gridid",
+                  "%dynamic_smem_size", "%total_smem_size",
+                  "%envreg0", "%pm3", "%pm3_64", "%lanemask_eq"):
+            assert is_special_reg(n), n
+
+    def test_volatile_registers(self):
+        for n in ("%clock", "%clock_hi", "%clock64", "%globaltimer",
+                  "%globaltimer_lo", "%globaltimer_hi", "%pm0", "%pm7_64"):
+            assert is_volatile_sreg(n), n
+
+    def test_stable_registers_are_not_volatile(self):
+        for n in ("%smid", "%nsmid", "%warpid", "%nwarpid", "%tid.x",
+                  "%laneid", "%gridid", "%envreg0", "%cluster_ctarank"):
+            assert not is_volatile_sreg(n), n
+
+
+class TestVolatileSregReads:
+    @pytest.mark.parametrize("level", range(1, 6))
+    def test_two_globaltimer_reads_around_a_store_stay_two_and_in_order(self, level):
+        out = optimize_body(_two_globaltimer_reads_body(), level=level)
+        assert verify_body(out) == []
+        reads = _sreg_reads(out, "%globaltimer")
+        stores = _opcode_indices(out, "st")
+        assert len(reads) == 2  # never merged into one sample
+        assert len(stores) == 2  # DCE keeps the stored results alive
+        assert reads[0] < stores[0] < reads[1] < stores[1]
+
+    @pytest.mark.parametrize("level", range(1, 6))
+    def test_clock_reads_are_not_merged_either(self, level):
+        # %clock is volatile: the two reads stay two.
+        body = [
+            RegDecl(type=".u32", name="%r0", count=None),
+            RegDecl(type=".u32", name="%r1", count=None),
+            ins("mov", [".u32"], R("%r0"), R("%clock")),
+            ins("mov", [".u32"], R("%r1"), R("%clock")),
+            ins("st", [".global", ".u32"], AddressOperand(base="%r0", offset=0), R("%r0")),
+            ins("st", [".global", ".u32"], AddressOperand(base="%r1", offset=4), R("%r1")),
+        ]
+        out = optimize_body(list(body), level=level)
+        assert len(_sreg_reads(out, "%clock")) == 2
+
+    @pytest.mark.parametrize("level", range(1, 6))
+    def test_loop_read_stays_in_loop(self, level):
+        out = optimize_body(_loop_read_body("%globaltimer", ".u64"), level=level)
+        assert verify_body(out) == []
+        lbl = next(i for i, s in enumerate(out)
+                   if isinstance(s, Label) and s.name == "loop")
+        reads = _sreg_reads(out, "%globaltimer")
+        assert len(reads) == 2  # the pre-loop read and the loop read
+        assert any(i > lbl for i in reads)  # the loop read was not hoisted
+
+    @pytest.mark.parametrize("level", range(1, 6))
+    def test_smid_read_twice_is_still_merged(self, level):
+        out = optimize_body(_loop_read_body("%smid", ".u32"), level=level)
+        assert verify_body(out) == []
+        # Stable register: the duplicate folds away to a single (hoisted) read.
+        assert len(_sreg_reads(out, "%smid")) == 1
+
+    def test_dce_keeps_a_volatile_read_whose_result_is_stored(self):
+        body = _two_globaltimer_reads_body()
+        out = dead_code_eliminate(list(body))
+        assert len(_sreg_reads(out, "%globaltimer")) == 2
+        assert len(_opcode_indices(out, "st")) == 2
+
+    @pytest.mark.parametrize("level", range(4, 6))
+    def test_scheduler_keeps_stamp_between_its_stores(self, level):
+        # Independent live work around the stamps gives the scheduler real
+        # freedom: the stamps must still sit between the two timer stores.
+        body = [
+            RegDecl(type=".u64", name="%rd0", count=None),
+            RegDecl(type=".u64", name="%rd1", count=None),
+            RegDecl(type=".u64", name="%addr", count=None),
+            RegDecl(type=".u32", name="%scratch", count=None),
+            ins("mov", [".u64"], R("%rd0"), R("%globaltimer")),
+            ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=0), R("%rd0")),
+            ins("mul", [".u32"], R("%scratch"), I(3), I(7)),
+            ins("mul", [".u32"], R("%scratch"), R("%scratch"), I(5)),
+            ins("mov", [".u64"], R("%rd1"), R("%globaltimer")),
+            ins("st", [".global", ".b64"], AddressOperand(base="%addr", offset=8), R("%rd1")),
+            ins("st", [".global", ".b32"], AddressOperand(base="%addr", offset=16), R("%scratch")),
+            ins("ret", []),
+        ]
+        out = optimize_body(list(body), level=level)
+        assert verify_body(out) == []
+        # the bait survived to the scheduler
+        assert len(_opcode_indices(out, "mul")) == 2
+        reads = _sreg_reads(out, "%globaltimer")
+        stores = [i for i, s in enumerate(out)
+                  if isinstance(s, Instruction) and s.opcode == "st"
+                  and getattr(s.operands[0], "offset", None) in (0, 8)]
+        assert reads[0] < stores[0] < reads[1] < stores[1]
 
 
 if __name__ == "__main__":

@@ -81,6 +81,29 @@ global_ptr = ptx.cvta.to_global(ptr)
 
 This is the common boundary between symbolic kernel parameters, special registers, and ordinary PTX registers.
 
+### The `ptx.special` accessors
+
+The accessor methods return a `Reg` that names the special register with its PTX type — each emits nothing itself. `clock()` is the 32-bit `%clock`; the rest:
+
+| Accessor | Register | Type | Notes |
+| --- | --- | --- | --- |
+| `globaltimer()` | `%globaltimer` | u64 | ns since an arbitrary origin, one clock for every SM |
+| `globaltimer_lo()` / `globaltimer_hi()` | `%globaltimer_lo` / `_hi` | u32 | cheaper when 32 bits do |
+| `clock64()` | `%clock64` | u64 | SM cycles |
+| `smid()` | `%smid` | u32 | the SM the CTA runs on |
+| `nsmid()` | `%nsmid` | u32 | an upper bound on `smid`, not the SM count |
+| `gridid()` | `%gridid` | u64 | tells launches apart |
+| `dynamic_smem_size()` | `%dynamic_smem_size` | u32 | lets a scheduler check its smem window |
+| `total_smem_size()` | `%total_smem_size` | u32 | |
+
+For anything without an accessor, `ptx.sreg(name)` returns the register with the right width — the clocks, timers, `%lanemask_*`, `%cluster*`, `%envreg<n>` and `%pm<n>` counters are all typed by a lookup table, and an explicit `ptx.sreg(name, dtype)` overrides it. An unknown name is u32.
+
+### Volatile registers and the optimizer
+
+The time and counter registers — `%clock`, `%clock64`, `%globaltimer*`, `%pm*` — change on every read. A read of one of them is a timestamp sample, and the optimizer treats it that way: two reads are never merged into one, a read is never hoisted out of a loop, the list scheduler never moves it across a memory operation, and DCE keeps it while its result is stored. "A stamp means now, between these two stores."
+
+Identity registers (`%smid`, `%warpid`, `%tid`, ...) are treated as values: duplicate reads fold to one. The PTX ISA hedges `%warpid` (and `%smid`) as changeable across preemption, but both are deliberately treated as values: their uses want value semantics, and a kernel that needs a stable warp index computes it from `%ctaid`/`%tid` as the ISA recommends.
+
 ## Arithmetic Helpers
 
 At the lowest level you can always write instruction wrappers:
