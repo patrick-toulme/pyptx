@@ -634,7 +634,7 @@ Raises:
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x735a3bd75a60>`
+- Value: `<built-in method cache_info of functools._lru_cache_wrapper object at 0x7f8be6475a60>`
 
 Report cache statistics
 
@@ -642,6 +642,6 @@ Report cache statistics
 
 - Kind: `attribute`
 
-- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x735a3bd75a60>`
+- Value: `<built-in method cache_clear of functools._lru_cache_wrapper object at 0x7f8be6475a60>`
 
 Clear the cache and cache statistics

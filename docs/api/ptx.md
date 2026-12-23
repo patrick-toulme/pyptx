@@ -142,6 +142,62 @@ No docstring yet.
 
 No docstring yet.
 
+#### `globaltimer() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer: u64 nanoseconds since an arbitrary origin,
+one clock for every SM.
+
+#### `globaltimer_lo() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer_lo: the lower 32 bits of %globaltimer.
+
+#### `globaltimer_hi() -> 'Reg'`
+
+- Kind: `method`
+
+%globaltimer_hi: the upper 32 bits of %globaltimer.
+
+#### `clock64() -> 'Reg'`
+
+- Kind: `method`
+
+%clock64: u64 SM cycle counter.
+
+#### `smid() -> 'Reg'`
+
+- Kind: `method`
+
+%smid: the SM the CTA runs on; stable for the CTA's lifetime.
+
+#### `nsmid() -> 'Reg'`
+
+- Kind: `method`
+
+%nsmid: an upper bound on %smid, not the SM count.
+
+#### `gridid() -> 'Reg'`
+
+- Kind: `method`
+
+%gridid: u64 identifier that tells launches apart.
+
+#### `dynamic_smem_size() -> 'Reg'`
+
+- Kind: `method`
+
+%dynamic_smem_size: u32 dynamically-allocated shared memory
+bytes; lets the scheduler check its smem window.
+
+#### `total_smem_size() -> 'Reg'`
+
+- Kind: `method`
+
+%total_smem_size: u32 total shared memory bytes per CTA.
+
 <a id="sreg"></a>
 
 ## `sreg`
@@ -149,7 +205,7 @@ No docstring yet.
 - Kind: `function`
 
 ```python
-sreg(name: 'str') -> 'Reg'
+sreg(name: 'str', dtype: 'PtxType | None' = None) -> 'Reg'
 ```
 
 Reference any PTX special register by name.
@@ -158,6 +214,11 @@ Usage:
     ptx.sreg("%cluster_ctarank")
     ptx.sreg("%clusterid.x")
     ptx.sreg("%smid")
+
+The register's PTX type comes from the special-register table, so
+width checks see e.g. %globaltimer as u64 rather than u32. Pass
+``dtype`` to override the table; an unknown name without ``dtype``
+is u32.
 
 For common ones, prefer ptx.special.tid.x() etc.
 
@@ -344,7 +405,7 @@ Usage:
 else_() -> 'Generator[None, None, None]'
 ```
 
-Else block — must follow an if_() block.
+Else block — must immediately follow an if_() block.
 
 Usage:
     with ptx.if_(pred):
@@ -1882,7 +1943,7 @@ dict(**kwargs) -> new dictionary initialized with the name=value pairs
 
 - Kind: `attribute`
 
-- Value: `<built-in method get of dict object at 0x735a3b802f80>`
+- Value: `<built-in method get of dict object at 0x7f8be61b72c0>`
 
 Return the value for key if key is in the dictionary, else default.
 
@@ -1890,7 +1951,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method setdefault of dict object at 0x735a3b802f80>`
+- Value: `<built-in method setdefault of dict object at 0x7f8be61b72c0>`
 
 Insert key with a value of default if key is not in the dictionary.
 
@@ -1900,7 +1961,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method pop of dict object at 0x735a3b802f80>`
+- Value: `<built-in method pop of dict object at 0x7f8be61b72c0>`
 
 D.pop(k[,d]) -> v, remove specified key and return the corresponding value.
 
@@ -1911,7 +1972,7 @@ raise a KeyError.
 
 - Kind: `attribute`
 
-- Value: `<built-in method popitem of dict object at 0x735a3b802f80>`
+- Value: `<built-in method popitem of dict object at 0x7f8be61b72c0>`
 
 Remove and return a (key, value) pair as a 2-tuple.
 
@@ -1922,7 +1983,7 @@ Raises KeyError if the dict is empty.
 
 - Kind: `attribute`
 
-- Value: `<built-in method keys of dict object at 0x735a3b802f80>`
+- Value: `<built-in method keys of dict object at 0x7f8be61b72c0>`
 
 D.keys() -> a set-like object providing a view on D's keys
 
@@ -1930,7 +1991,7 @@ D.keys() -> a set-like object providing a view on D's keys
 
 - Kind: `attribute`
 
-- Value: `<built-in method items of dict object at 0x735a3b802f80>`
+- Value: `<built-in method items of dict object at 0x7f8be61b72c0>`
 
 D.items() -> a set-like object providing a view on D's items
 
@@ -1938,7 +1999,7 @@ D.items() -> a set-like object providing a view on D's items
 
 - Kind: `attribute`
 
-- Value: `<built-in method values of dict object at 0x735a3b802f80>`
+- Value: `<built-in method values of dict object at 0x7f8be61b72c0>`
 
 D.values() -> an object providing a view on D's values
 
@@ -1946,7 +2007,7 @@ D.values() -> an object providing a view on D's values
 
 - Kind: `attribute`
 
-- Value: `<built-in method update of dict object at 0x735a3b802f80>`
+- Value: `<built-in method update of dict object at 0x7f8be61b72c0>`
 
 D.update([E, ]**F) -> None.  Update D from mapping/iterable E and F.
 If E is present and has a .keys() method, then does:  for k in E.keys(): D[k] = E[k]
@@ -1957,7 +2018,7 @@ In either case, this is followed by: for k in F:  D[k] = F[k]
 
 - Kind: `attribute`
 
-- Value: `<built-in method fromkeys of type object at 0x735a3cd3ef60>`
+- Value: `<built-in method fromkeys of type object at 0x7f8be733ef60>`
 
 Create a new dictionary with keys from iterable and values set to value.
 
@@ -1965,7 +2026,7 @@ Create a new dictionary with keys from iterable and values set to value.
 
 - Kind: `attribute`
 
-- Value: `<built-in method clear of dict object at 0x735a3b802f80>`
+- Value: `<built-in method clear of dict object at 0x7f8be61b72c0>`
 
 D.clear() -> None.  Remove all items from D.
 
@@ -1973,6 +2034,6 @@ D.clear() -> None.  Remove all items from D.
 
 - Kind: `attribute`
 
-- Value: `<built-in method copy of dict object at 0x735a3b802f80>`
+- Value: `<built-in method copy of dict object at 0x7f8be61b72c0>`
 
 D.copy() -> a shallow copy of D
