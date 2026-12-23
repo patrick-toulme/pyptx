@@ -845,9 +845,8 @@ def loop(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) 
 @contextmanager
 def do_while(label_name: str | None = None, *, pred: "Reg | NegPred | None" = None) -> Generator[Loop, None, None]:
     """
-    Emit a do-while: ``label: [body] @pred bra label;`` — the body runs before the predicate's first check, so a
-    caller whose condition is computed at the body's end (a worker's remaining rows, a GEMM's remaining steps)
-    states the loop this way. The label is emitted on entry and a conditional backward branch on exit; a caller
+    Emit a do-while: ``label: [body] @pred bra label;`` — the body runs before the predicate's first check.
+    The label is emitted on entry and a conditional backward branch on exit; a caller
     that omits ``pred`` takes an unconditional backward branch, and loops until a ``break_()``.
 
     The context manager yields a ``Loop`` handle, whose ``break_()`` leaves the loop from its middle — the exit
