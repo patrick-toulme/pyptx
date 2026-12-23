@@ -223,6 +223,7 @@ Blackwell (sm_100a):
 Docs:
 
 - [Getting Started](https://pyptx.dev/getting-started/)
+- [Device Functions](https://pyptx.dev/guides/device-functions/)
 - [Performance](https://pyptx.dev/performance/)
 - [Debugging](https://pyptx.dev/guides/debugging/)
 - [vs Triton/CUTLASS/Pallas](https://pyptx.dev/comparison/)

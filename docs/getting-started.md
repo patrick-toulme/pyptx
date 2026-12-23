@@ -101,6 +101,8 @@ GEMM.
 ## What To Read Next
 
 - [First Kernel](guides/first-kernel.md) for the basic authoring pattern
+- [Device Functions](guides/device-functions.md) to define reusable PTX
+  functions callable from kernels and CUDA C++
 - [JAX Runtime](runtime/jax.md) if you want to call kernels from `jax.jit`
 - [Torch Runtime](runtime/torch.md) if you want PyTorch or `torch.compile`
 - [Examples](examples/index.md) for real kernels
