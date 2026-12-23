@@ -17,13 +17,38 @@ Structured control flow helpers let you write branchy PTX without dropping into 
 
 ```python
 tid = reg.from_(ptx.special.tid.x(), u32)
+i = reg.scalar(u32)
+n = reg.scalar(u32)
 
 with ptx.if_(tid == 0):
     ptx.inst.mov.u32(tid, 1)
 
-with ptx.loop("k_loop", pred=(tid < 4)):
-    tid += 1
+with ptx.if_(~(i < n)):                  # negated: body runs when i >= n
+    ptx.inst.mov.u32(tid, 1)
+
+with ptx.while_do(pred=(i < n)):         # checked before each pass
+    i += 1
+
+with ptx.do_while(pred=(i < n)):         # body runs before the first check
+    i += 1
+
+with ptx.loop() as lp:                   # unconditional: exits via break_
+    i += 1
+    with ptx.if_(i >= n):
+        lp.break_()
+
+with ptx.scope():                        # registers declared here are block-local
+    tmp = reg.scalar(u32)
+    ptx.inst.mov.u32(tmp, 1)
+
+for k in ptx.range_(0, 4):               # counted loop: k is a register
+    ptx.inst.mov.u32(k, 1)
+
+ptx.kloop(n, unroll=4, body=lambda: ptx.inst.mov.u32(i, 1))
 ```
+
+A comparison is re-evaluated at every check a loop makes; a bare register
+is tested as-is; `~p` negates either.
 
 Important point: these are still PTX control-flow emitters. They are not high-level dataflow constructs.
 
@@ -118,7 +143,7 @@ The generated API reference for `pyptx.ptx` is comprehensive, but it is intentio
 
 When you browse `pyptx.ptx`, think in these groups:
 
-1. control flow: `if_`, `loop`, `kloop`, `scope`
+1. control flow: `if_`, `while_do`, `do_while`, `loop`, `kloop`, `range_`, `scope`
 2. addressing and params: `addr`, `param`, `cvta`
 3. barriers and pipeline: `mbarrier`, `named_barrier`, `pipeline`
 4. matrix/tensor ops: `wgmma`, `tma`, `stmatrix`, `ldmatrix`

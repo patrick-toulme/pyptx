@@ -168,8 +168,14 @@ Python-level control flow is traced:
   `setp`/`bra`/`label` triples around the body, using
   `fresh_label("If")` / `fresh_label("End")` for the targets.
 - `ptx.loop("name", pred=...)`: emit a labeled backward branch.
-- `ptx.range_(n)`: emit an unrolled loop. Python-side — the body
-  gets traced `n` times, each with its own register state.
+- `ptx.while_do(...)`/`ptx.do_while(...)`: emit the guard/back-edge shapes,
+  re-emitting comparison conditions at every check (see the Control Flow
+  section of the PTX namespace guide).
+- `ptx.range_(start, stop, step)`: emit a counted runtime loop —
+  label, exit check, body, increment, back edge — traced once; the
+  counter is a register.
+- `ptx.kloop(total, unroll=..., body=...)`: unroll the body at trace
+  time, `unroll`-wide, plus a peeled tail ladder.
 
 Python `for i in range(...):` with a constant `n` is handled at the
 **Python level**, not the PTX level — the loop body is traced `n`
