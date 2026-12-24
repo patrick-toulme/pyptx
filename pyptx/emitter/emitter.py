@@ -12,6 +12,7 @@ from pyptx.ir.nodes import (
     AddressSize,
     BlankLine,
     Block,
+    BranchTargets,
     Comment,
     Directive,
     Function,
@@ -217,6 +218,8 @@ def _emit_statement(s: Statement) -> str:
             return _emit_instruction(s)
         case Label():
             return _emit_label(s)
+        case BranchTargets():
+            return _emit_branch_targets(s)
         case RegDecl():
             return _emit_reg_decl(s)
         case VarDecl():
@@ -299,6 +302,13 @@ def _emit_label(label: Label) -> str:
     if label.formatting:
         indent = label.formatting.indent
     return f"{indent}{label.name}:"
+
+
+def _emit_branch_targets(bt: BranchTargets) -> str:
+    indent = ""
+    if bt.formatting:
+        indent = bt.formatting.indent
+    return f"{indent}{bt.name}: .branchtargets {', '.join(bt.labels)};"
 
 
 def _emit_reg_decl(rd: RegDecl) -> str:
