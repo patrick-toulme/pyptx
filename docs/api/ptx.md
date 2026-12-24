@@ -64,6 +64,9 @@ Usage (inside a @kernel function):
 - [`add`](#add)
 - [`ret`](#ret)
 - [`bra`](#bra)
+- [`brx_idx`](#brx-idx)
+- [`switch`](#switch)
+- [`trap`](#trap)
 - [`label`](#label)
 - [`addr`](#addr)
 - [`param`](#param)
@@ -1387,6 +1390,95 @@ bra(label: 'str', *, pred: 'Reg | NegPred | None' = None) -> 'None'
 
 Emit bra label;
 
+<a id="brx-idx"></a>
+
+## `brx_idx`
+
+- Kind: `function`
+
+```python
+brx_idx(index: 'Reg', targets: 'Sequence[str]', *, uniform: 'bool' = True, name: 'str | None' = None) -> 'str'
+```
+
+Emit a ``.branchtargets`` table and a ``brx.idx`` through it.
+
+Low-level dispatch: control jumps to ``targets[index]``. The index
+must be a 32-bit register — cvt a wider value first. The PTX ISA
+names ``.u32`` for the index; ``u32`` is the portable choice, while
+``s32``/``b32`` are accepted at trace time and by ptxas. An index outside the
+list is undefined behaviour at the PTX level, so guard it with a
+bounds check when it can be out of range; :func:`switch` is the
+guarded, structured form built on this.
+
+``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+every active thread in the warp takes the same target — true
+whenever the index is warp-uniform, e.g. read from CTA-uniform
+state.
+
+``name`` pins the table symbol; by default a fresh name is
+allocated. Returns the table symbol name.
+
+Usage::
+
+    ptx.brx_idx(op, ["$_op0", "$_op1", "$_unknown"])
+
+<a id="switch"></a>
+
+## `switch`
+
+- Kind: `function`
+
+```python
+switch(index: 'Reg', n: 'int', *, uniform: 'bool' = True, mode: 'str' = 'table') -> 'Generator[_SwitchScope, None, None]'
+```
+
+Structured dispatch on a run-time index through ``brx.idx``.
+
+Usage (same shape as :func:`if_` and :func:`loop`)::
+
+    with ptx.switch(op, n=3) as sw:
+        with sw.case(0):
+            ...
+        with sw.case(1):
+            ...
+        with sw.default():
+            ptx.trap()
+
+Emits a bounds check (``setp.ge.u32`` to the default), a
+``.branchtargets`` table and one ``brx.idx`` (``mode="table"``,
+default), or a ``setp.eq.u32`` compare chain with identical
+semantics (``mode="chain"`` — the fallback if a pass or toolchain
+mishandles ``brx``). ``uniform`` has no effect in chain mode (no
+``brx`` is emitted).
+
+``uniform=True`` (the default) emits ``brx.idx.uni``, promising that
+every active thread in the warp takes the same target — valid
+whenever the index is warp-uniform, e.g. read from CTA-uniform
+state; pass ``uniform=False`` for a per-thread index.
+
+Every case index in ``[0, n)`` may be written at most once, in any
+order; a case that is never written falls to the default. Without
+``sw.default()``, an index outside the written cases (or out of
+range) does nothing: it jumps to the end of the switch. A common
+pattern is a default that traps, so an out-of-range index fails
+loudly.
+
+Trace-time errors: ``n < 1``, a non-32-bit index register, a case
+index outside ``[0, n)``, a repeated case, a second default, or
+``case``/``default`` used outside their switch block.
+
+<a id="trap"></a>
+
+## `trap`
+
+- Kind: `function`
+
+```python
+trap() -> 'None'
+```
+
+Emit trap; — invalid-operation halt, for loud failure paths.
+
 <a id="label"></a>
 
 ## `label`
@@ -1943,7 +2035,7 @@ dict(**kwargs) -> new dictionary initialized with the name=value pairs
 
 - Kind: `attribute`
 
-- Value: `<built-in method get of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method get of dict object at 0x7fceab944bc0>`
 
 Return the value for key if key is in the dictionary, else default.
 
@@ -1951,7 +2043,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method setdefault of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method setdefault of dict object at 0x7fceab944bc0>`
 
 Insert key with a value of default if key is not in the dictionary.
 
@@ -1961,7 +2053,7 @@ Return the value for key if key is in the dictionary, else default.
 
 - Kind: `attribute`
 
-- Value: `<built-in method pop of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method pop of dict object at 0x7fceab944bc0>`
 
 D.pop(k[,d]) -> v, remove specified key and return the corresponding value.
 
@@ -1972,7 +2064,7 @@ raise a KeyError.
 
 - Kind: `attribute`
 
-- Value: `<built-in method popitem of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method popitem of dict object at 0x7fceab944bc0>`
 
 Remove and return a (key, value) pair as a 2-tuple.
 
@@ -1983,7 +2075,7 @@ Raises KeyError if the dict is empty.
 
 - Kind: `attribute`
 
-- Value: `<built-in method keys of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method keys of dict object at 0x7fceab944bc0>`
 
 D.keys() -> a set-like object providing a view on D's keys
 
@@ -1991,7 +2083,7 @@ D.keys() -> a set-like object providing a view on D's keys
 
 - Kind: `attribute`
 
-- Value: `<built-in method items of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method items of dict object at 0x7fceab944bc0>`
 
 D.items() -> a set-like object providing a view on D's items
 
@@ -1999,7 +2091,7 @@ D.items() -> a set-like object providing a view on D's items
 
 - Kind: `attribute`
 
-- Value: `<built-in method values of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method values of dict object at 0x7fceab944bc0>`
 
 D.values() -> an object providing a view on D's values
 
@@ -2007,7 +2099,7 @@ D.values() -> an object providing a view on D's values
 
 - Kind: `attribute`
 
-- Value: `<built-in method update of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method update of dict object at 0x7fceab944bc0>`
 
 D.update([E, ]**F) -> None.  Update D from mapping/iterable E and F.
 If E is present and has a .keys() method, then does:  for k in E.keys(): D[k] = E[k]
@@ -2018,7 +2110,7 @@ In either case, this is followed by: for k in F:  D[k] = F[k]
 
 - Kind: `attribute`
 
-- Value: `<built-in method fromkeys of type object at 0x7f8be733ef60>`
+- Value: `<built-in method fromkeys of type object at 0x7fceacd3ef60>`
 
 Create a new dictionary with keys from iterable and values set to value.
 
@@ -2026,7 +2118,7 @@ Create a new dictionary with keys from iterable and values set to value.
 
 - Kind: `attribute`
 
-- Value: `<built-in method clear of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method clear of dict object at 0x7fceab944bc0>`
 
 D.clear() -> None.  Remove all items from D.
 
@@ -2034,6 +2126,6 @@ D.clear() -> None.  Remove all items from D.
 
 - Kind: `attribute`
 
-- Value: `<built-in method copy of dict object at 0x7f8be61b72c0>`
+- Value: `<built-in method copy of dict object at 0x7fceab944bc0>`
 
 D.copy() -> a shallow copy of D
